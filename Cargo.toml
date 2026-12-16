@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/pocketfs-core",
+    "crates/pocketfs-host",
+]
+resolver = "2"
