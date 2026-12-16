@@ -17,6 +17,9 @@ class NfcNdefHceService : HostApduService() {
 
         // SELECT AID D2760000850101 (NDEF Tag Application)
         if (matchesSelectAid(commandApdu)) {
+            // Only act as a tag while a share is actually running; otherwise stay silent
+            // instead of handing out a stale or loopback URL.
+            if (currentShareUrl == null || !WebShareServer.sessionActive) return SW_NOT_FOUND
             selectedFile = 0
             return SW_OK
         }
@@ -54,7 +57,7 @@ class NfcNdefHceService : HostApduService() {
 
             val data = when (selectedFile) {
                 0xE103 -> CC_FILE
-                0xE104 -> buildNdefFile(currentShareUrl)
+                0xE104 -> buildNdefFile(currentShareUrl ?: return SW_NOT_FOUND)
                 else -> return SW_NOT_FOUND
             }
             if (offset >= data.size) return SW_OK
@@ -85,7 +88,7 @@ class NfcNdefHceService : HostApduService() {
 
     companion object {
         @Volatile
-        var currentShareUrl: String = "http://127.0.0.1:${WebShareServer.DEFAULT_PORT}/"
+        var currentShareUrl: String? = null
 
         private val SW_OK = byteArrayOf(0x90.toByte(), 0x00.toByte())
         private val SW_NOT_FOUND = byteArrayOf(0x6A.toByte(), 0x82.toByte())

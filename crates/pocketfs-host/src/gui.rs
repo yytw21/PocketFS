@@ -2,14 +2,15 @@ use crate::winfsp_fs::{DeviceMount, PocketFsRouter, WinFspMountHandle};
 use anyhow::Result;
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, TextureHandle, Vec2};
 use parking_lot::Mutex;
-use pocketfs_core::adb::{deploy_and_start_agent, find_adb, list_devices, AdbDevice, DeviceAgentGuard};
+use pocketfs_core::adb::{
+    deploy_and_start_agent, find_adb, list_devices, AdbDevice, DeviceAgentGuard, ADB_AGENT_BASE_PORT,
+};
 use pocketfs_core::cache::CacheConfig;
 use pocketfs_core::edgelink::{
-    compute_sas_code, decode_hex_32, derive_shared_key, discover_edgelink_v2,
-    load_or_create_vault, sanitize_device_name, save_vault, DiscoveredPeer, PairedPeer,
+    discover_edgelink_v2, load_or_create_vault, local_pc_identity, sanitize_device_name, save_vault,
+    DiscoveredPeer, PairedPeer,
 };
-use pocketfs_core::{AuthCreds, CachedRemoteFs, PocketFsClient};
-use qrcode::QrCode;
+use pocketfs_core::{begin_handshake, AuthCreds, CachedRemoteFs, CodeCheck, FsError, PocketFsClient};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::os::windows::process::CommandExt;
@@ -21,13 +22,40 @@ use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn shell_open(path: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let op = wide("open");
+    let file = wide(path);
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    r as isize > 32
+}
+
 #[derive(Clone)]
 pub struct PairingUiState {
     pub device_name: String,
+    pub device_info: String,
     pub addr: SocketAddr,
-    pub sas_code: String,
+    /// Code shown on the PC; the phone user types it on the phone.
+    pub local_code: String,
     pub status_msg: String,
-    pub in_progress: bool,
+    /// True while the PC user still has to type the code shown on the phone.
+    pub awaiting_code: bool,
+}
+
+pub enum PairAction {
+    Submit(String),
+    Reject,
 }
 
 pub struct GuiState {
@@ -36,10 +64,16 @@ pub struct GuiState {
     pub devices: Mutex<Vec<(String, String, Arc<CachedRemoteFs>)>>,
     pub discovered_peers: Mutex<Vec<DiscoveredPeer>>,
     pub pairing: Mutex<Option<PairingUiState>>,
+    pub pair_tx: Mutex<Option<mpsc::Sender<PairAction>>>,
+    /// Sessions verified during this run (device_id -> creds, name). Never written to disk:
+    /// after the app restarts every phone must be verified again with the dual code.
+    pub sessions: Mutex<HashMap<String, (AuthCreds, String)>>,
     pub mount_handle: Mutex<Option<WinFspMountHandle>>,
+    pub router: Mutex<Option<Arc<PocketFsRouter>>>,
     pub guards: Mutex<Vec<DeviceAgentGuard>>,
     pub should_quit: AtomicBool,
     pub scanning: AtomicBool,
+    pub last_error: Mutex<String>,
 }
 
 impl GuiState {
@@ -50,10 +84,25 @@ impl GuiState {
             devices: Mutex::new(Vec::new()),
             discovered_peers: Mutex::new(Vec::new()),
             pairing: Mutex::new(None),
+            pair_tx: Mutex::new(None),
+            sessions: Mutex::new(HashMap::new()),
             mount_handle: Mutex::new(None),
+            router: Mutex::new(None),
             guards: Mutex::new(Vec::new()),
             should_quit: AtomicBool::new(false),
             scanning: AtomicBool::new(false),
+            last_error: Mutex::new(String::new()),
+        })
+    }
+
+    fn reconnect_hook(dev_id: String) -> pocketfs_core::client::ReconnectHook {
+        Arc::new(move || {
+            let v = load_or_create_vault().ok()?;
+            discover_edgelink_v2(&v, Duration::from_millis(900))
+                .ok()?
+                .into_iter()
+                .find(|x| x.device_id == dev_id)
+                .map(|x| x.addr)
         })
     }
 
@@ -63,6 +112,7 @@ impl GuiState {
         }
         let old_mh = self.mount_handle.lock().take();
         drop(old_mh);
+        *self.router.lock() = None;
         self.devices.lock().clear();
         let old_guards = std::mem::take(&mut *self.guards.lock());
         drop(old_guards);
@@ -71,41 +121,26 @@ impl GuiState {
         let mut new_devs = Vec::new();
         let mut new_guards = Vec::new();
 
-        if let Ok(mut vault) = load_or_create_vault() {
+        if let Ok(vault) = load_or_create_vault() {
             if let Ok(peers) = discover_edgelink_v2(&vault, Duration::from_millis(1000)) {
                 *self.discovered_peers.lock() = peers.clone();
-                let mut vault_dirty = false;
+                // Only phones verified earlier in this run reconnect silently (session resume).
                 for p in peers {
-                    if let Some(paired) = vault.find_peer(&p.device_id).cloned() {
-                        if let Ok(sk) = decode_hex_32(&paired.shared_key_hex) {
-                            let client = Arc::new(PocketFsClient::with_auth(
-                                p.addr,
-                                6,
-                                Some(AuthCreds {
-                                    pc_id: vault.pc_id.clone(),
-                                    shared_key: sk,
-                                }),
-                            ));
-                            let dev_id = p.device_id.clone();
-                            client.set_reconnect_hook(Arc::new(move || {
-                                let v = load_or_create_vault().ok()?;
-                                discover_edgelink_v2(&v, Duration::from_millis(900))
-                                    .ok()?
-                                    .into_iter()
-                                    .find(|x| x.device_id == dev_id)
-                                    .map(|x| x.addr)
-                            }));
-                            if client.ping().is_ok() {
-                                vault.record_peer_ip(&p.device_id, &p.addr.ip().to_string());
-                                vault_dirty = true;
-                                let fs = CachedRemoteFs::new(client, cache_cfg.clone());
-                                new_devs.push((sanitize_device_name(&p.name), p.name, fs));
-                            }
+                    let known = self.sessions.lock().get(&p.device_id).cloned();
+                    let Some((creds, name)) = known else { continue };
+                    let client = Arc::new(PocketFsClient::with_auth(p.addr, 6, Some(creds)));
+                    client.set_reconnect_hook(Self::reconnect_hook(p.device_id.clone()));
+                    match client.ping() {
+                        Ok(_) => {
+                            let fs = CachedRemoteFs::new(client, cache_cfg.clone());
+                            new_devs.push((sanitize_device_name(&name), name, fs));
                         }
+                        Err(FsError::PermissionDenied) => {
+                            // Phone restarted or the user disconnected us: verify again.
+                            self.sessions.lock().remove(&p.device_id);
+                        }
+                        Err(_) => {}
                     }
-                }
-                if vault_dirty {
-                    let _ = save_vault(&vault);
                 }
             }
         }
@@ -114,14 +149,19 @@ impl GuiState {
             let adb = find_adb();
             if let Ok(adb_devs) = list_devices(&adb) {
                 for (idx, dev) in adb_devs.iter().enumerate() {
-                    let remote_port = 19600 + idx as u16;
-                    if let Ok(guard) =
-                        deploy_and_start_agent(&adb, dev, &self.apk_path, remote_port, "/sdcard")
-                    {
-                        let client = Arc::new(PocketFsClient::new(guard.addr(), 6));
-                        let fs = CachedRemoteFs::new(client, cache_cfg.clone());
-                        new_devs.push((dev.display_name.clone(), dev.model.clone(), fs));
-                        new_guards.push(guard);
+                    let remote_port = ADB_AGENT_BASE_PORT + idx as u16;
+                    match deploy_and_start_agent(&adb, dev, &self.apk_path, remote_port, "/sdcard") {
+                        Ok(guard) => {
+                            let client = Arc::new(PocketFsClient::with_auth(
+                                guard.addr(),
+                                6,
+                                Some(guard.creds.clone()),
+                            ));
+                            let fs = CachedRemoteFs::new(client, cache_cfg.clone());
+                            new_devs.push((dev.display_name.clone(), dev.model.clone(), fs));
+                            new_guards.push(guard);
+                        }
+                        Err(e) => *self.last_error.lock() = format!("ADB 启动失败 ({}): {e}", dev.model),
                     }
                 }
             }
@@ -136,77 +176,95 @@ impl GuiState {
         self.scanning.store(false, Ordering::SeqCst);
     }
 
-    pub fn start_pairing(self: &Arc<Self>, peer: DiscoveredPeer) {
-        let st = Arc::clone(self);
-        std::thread::spawn(move || {
-            let Ok(mut vault) = load_or_create_vault() else {
-                return;
-            };
-            let Ok(pc_pub) = decode_hex_32(&vault.pc_pubkey_hex) else {
-                return;
-            };
-            let client = PocketFsClient::new(peer.addr, 2);
-            let Ok(init) = client.pair_init(&vault.pc_id, &vault.pc_name, &pc_pub) else {
-                *st.pairing.lock() = Some(PairingUiState {
-                    device_name: peer.name,
-                    addr: peer.addr,
-                    sas_code: "------".to_string(),
-                    status_msg: "无法连接手机发起配对".to_string(),
-                    in_progress: false,
-                });
-                return;
-            };
-            let phone_pub_hex = hex::encode(init.phone_pubkey);
-            let Ok(shared_key) = derive_shared_key(&vault.pc_privkey_hex, &phone_pub_hex) else {
-                return;
-            };
-            let sas = compute_sas_code(&shared_key, &pc_pub, &init.phone_pubkey);
-            *st.pairing.lock() = Some(PairingUiState {
-                device_name: init.device_name.clone(),
-                addr: peer.addr,
-                sas_code: sas.clone(),
-                status_msg: "请在手机上核对 6 位校验码并点击「允许挂载」...".to_string(),
-                in_progress: init.status == 0,
-            });
+    fn set_pair_status(&self, msg: &str, awaiting: bool) {
+        if let Some(p) = self.pairing.lock().as_mut() {
+            p.status_msg = msg.to_string();
+            p.awaiting_code = awaiting;
+        }
+    }
 
-            let mut approved = init.status == 1;
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while !approved && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(500));
-                match client.pair_status(&vault.pc_id) {
-                    Ok(1) => {
-                        approved = true;
-                        break;
-                    }
-                    Ok(2) => {
-                        if let Some(ref mut p) = *st.pairing.lock() {
-                            p.status_msg = "手机端已拒绝配对".to_string();
-                            p.in_progress = false;
+    /// Dual one-time-code handshake driven by the GUI pairing card.
+    pub fn start_pairing(self: &Arc<Self>, peer: DiscoveredPeer) {
+        if self.pair_tx.lock().is_some() {
+            return;
+        }
+        let st = Arc::clone(self);
+        let (tx, rx) = mpsc::channel::<PairAction>();
+        *self.pair_tx.lock() = Some(tx);
+        *self.pairing.lock() = Some(PairingUiState {
+            device_name: peer.name.clone(),
+            device_info: String::new(),
+            addr: peer.addr,
+            local_code: "------".into(),
+            status_msg: "正在发起连接请求...".into(),
+            awaiting_code: false,
+        });
+        std::thread::spawn(move || {
+            let (pc_name, pc_info) = local_pc_identity();
+            let mut hs = match begin_handshake(peer.addr, &pc_name, &pc_info) {
+                Ok(h) => h,
+                Err(e) => {
+                    st.set_pair_status(&format!("手机未接受连接请求：{e}（可能有其他请求待确认，或刚被拒绝需等待 30 秒）"), false);
+                    *st.pair_tx.lock() = None;
+                    return;
+                }
+            };
+            if let Some(p) = st.pairing.lock().as_mut() {
+                p.device_name = hs.peer.name.clone();
+                p.device_info = hs.peer.info.clone();
+                p.local_code = hs.local_code.clone();
+                p.status_msg = "请在手机上输入上方验证码，并在下方输入手机屏幕上的验证码".into();
+                p.awaiting_code = true;
+            }
+            loop {
+                match rx.recv_timeout(Duration::from_secs(180)) {
+                    Ok(PairAction::Submit(code)) => match hs.check_code(&code) {
+                        CodeCheck::Correct => break,
+                        CodeCheck::Wrong { attempts_left } => {
+                            st.set_pair_status(&format!("验证码不正确，还可尝试 {attempts_left} 次"), true)
                         }
+                        CodeCheck::Exhausted => {
+                            hs.reject();
+                            st.set_pair_status("验证码错误次数过多，已取消本次连接", false);
+                            *st.pair_tx.lock() = None;
+                            return;
+                        }
+                    },
+                    Ok(PairAction::Reject) | Err(_) => {
+                        hs.reject();
+                        *st.pairing.lock() = None;
+                        *st.pair_tx.lock() = None;
                         return;
                     }
-                    _ => {}
                 }
             }
-            if !approved {
-                if let Some(ref mut p) = *st.pairing.lock() {
-                    p.status_msg = "配对等待超时".to_string();
-                    p.in_progress = false;
+            st.set_pair_status("电脑端已确认，等待手机端输入验证码并确认...", false);
+            let info = hs.peer.clone();
+            match hs.confirm() {
+                Ok(creds) => {
+                    st.sessions
+                        .lock()
+                        .insert(peer.device_id.clone(), (creds, info.name.clone()));
+                    if let Ok(mut vault) = load_or_create_vault() {
+                        vault.upsert_peer(PairedPeer {
+                            device_id: peer.device_id.clone(),
+                            name: info.name,
+                            pubkey_hex: String::new(),
+                            shared_key_hex: String::new(),
+                            last_known_ips: vec![peer.addr.ip().to_string()],
+                            auto_mount: true,
+                        });
+                        let _ = save_vault(&vault);
+                    }
+                    *st.pairing.lock() = None;
+                    *st.pair_tx.lock() = None;
+                    st.scan_and_connect();
                 }
-                return;
+                Err(e) => {
+                    st.set_pair_status(&format!("手机端拒绝或超时未确认：{e}"), false);
+                    *st.pair_tx.lock() = None;
+                }
             }
-
-            vault.upsert_peer(PairedPeer {
-                device_id: init.device_id,
-                name: init.device_name,
-                pubkey_hex: phone_pub_hex,
-                shared_key_hex: hex::encode(shared_key),
-                last_known_ips: vec![peer.addr.ip().to_string()],
-                auto_mount: true,
-            });
-            let _ = save_vault(&vault);
-            *st.pairing.lock() = None;
-            st.scan_and_connect();
         });
     }
 
@@ -231,8 +289,12 @@ impl GuiState {
             })
             .collect();
         let router = Arc::new(PocketFsRouter::new(mounts, false));
-        if let Ok(h) = WinFspMountHandle::start(&self.drive, "PocketFS", router) {
-            *mh = Some(h);
+        match WinFspMountHandle::start(&self.drive, "PocketFS", Arc::clone(&router)) {
+            Ok(h) => {
+                *mh = Some(h);
+                *self.router.lock() = Some(router);
+            }
+            Err(e) => *self.last_error.lock() = format!("挂载 {} 失败: {e}（是否已安装 WinFsp？盘符是否被占用？）", self.drive),
         }
     }
 }
@@ -415,8 +477,7 @@ struct PocketFsApp {
     last_write_bytes: u64,
     read_mb_s: f64,
     write_mb_s: f64,
-    show_qr: bool,
-    qr_tex: Option<TextureHandle>,
+    pair_input: String,
 }
 
 impl PocketFsApp {
@@ -444,8 +505,7 @@ impl PocketFsApp {
             last_write_bytes: 0,
             read_mb_s: 0.0,
             write_mb_s: 0.0,
-            show_qr: false,
-            qr_tex: None,
+            pair_input: String::new(),
         }
     }
 
@@ -596,11 +656,13 @@ impl PocketFsApp {
         let devs = self.state.devices.lock();
         if let Some((dn, _, _)) = devs.get(self.selected_dev) {
             let win_path = format!("{}\\{}\\{}", self.state.drive, dn, rel.replace('/', "\\"));
-            let _ = Command::new("cmd")
-                .args(["/c", "start", "", &win_path])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-            self.status_note = format!("已打开: {rel}");
+            // ShellExecuteW instead of `cmd /c start`: a phone-side file name such as
+            // "a&calc.exe" must never be parsed by cmd.exe as a second command.
+            self.status_note = if shell_open(&win_path) {
+                format!("已打开: {rel}")
+            } else {
+                format!("无法打开: {rel}")
+            };
         } else {
             self.status_note = "请先连接手机并挂载 Z: 盘".to_string();
         }
@@ -1202,51 +1264,21 @@ impl PocketFsApp {
             .corner_radius(16)
             .inner_margin(14)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("手机设备与免 ADB 配对").size(14.5).strong().color(Color32::from_rgb(17, 24, 39)));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(if self.show_qr { "隐藏二维码" } else { "配对二维码" }).clicked() {
-                            self.show_qr = !self.show_qr;
+                ui.label(RichText::new("手机设备 · 双端验证码连接").size(14.5).strong().color(Color32::from_rgb(17, 24, 39)));
+
+                let last_err = self.state.last_error.lock().clone();
+                if !last_err.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&last_err).size(12.0).color(Color32::from_rgb(220, 38, 38)));
+                        if ui.small_button("知道了").clicked() {
+                            self.state.last_error.lock().clear();
                         }
                     });
-                });
-
-                if self.show_qr {
-                    if self.qr_tex.is_none() {
-                        if let Ok(vault) = load_or_create_vault() {
-                            let payload = format!(
-                                "edgelink://pair?pc_id={}&pc_name={}&pubkey={}",
-                                vault.pc_id, vault.pc_name, vault.pc_pubkey_hex
-                            );
-                            if let Ok(code) = QrCode::new(payload.as_bytes()) {
-                                let w = code.width();
-                                let scale = 4usize;
-                                let img_w = (w + 4) * scale;
-                                let mut pixels = vec![Color32::WHITE; img_w * img_w];
-                                for y in 0..w {
-                                    for x in 0..w {
-                                        if code[(x, y)] == qrcode::Color::Dark {
-                                            for dy in 0..scale {
-                                                for dx in 0..scale {
-                                                    let px = (x + 2) * scale + dx;
-                                                    let py = (y + 2) * scale + dy;
-                                                    pixels[py * img_w + px] = Color32::BLACK;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                let cimg = ColorImage {
-                                    size: [img_w, img_w],
-                                    pixels,
-                                };
-                                self.qr_tex = Some(ctx.load_texture("edgelink_qr", cimg, egui::TextureOptions::NEAREST));
-                            }
-                        }
-                    }
-                    if let Some(tex) = &self.qr_tex {
-                        ui.add_space(6.0);
-                        ui.image((tex.id(), Vec2::new(140.0, 140.0)));
+                }
+                if let Some(router) = self.state.router.lock().clone() {
+                    for e in router.take_errors() {
+                        *self.state.last_error.lock() = e;
                     }
                 }
 
@@ -1256,11 +1288,41 @@ impl PocketFsApp {
                         .fill(Color32::from_rgb(239, 246, 255))
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(147, 197, 253)))
                         .corner_radius(12)
-                        .inner_margin(10)
+                        .inner_margin(12)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(format!("正在配对: {} ({})", pstate.device_name, pstate.addr)).color(Color32::from_rgb(30, 58, 138)));
-                            ui.label(RichText::new(format!("6 位安全校验码: {}", pstate.sas_code)).size(20.0).strong().color(Color32::from_rgb(37, 99, 235)));
+                            ui.label(RichText::new("有手机请求连接，请核对设备信息").strong().color(Color32::from_rgb(30, 58, 138)));
+                            ui.label(RichText::new(format!("设备: {}  ·  {}", pstate.device_name, pstate.addr.ip())).color(Color32::from_rgb(30, 58, 138)));
+                            if !pstate.device_info.is_empty() {
+                                ui.label(RichText::new(&pstate.device_info).size(12.0).color(Color32::from_rgb(59, 130, 246)));
+                            }
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("① 在手机上输入本机验证码:").size(12.5).color(Color32::from_rgb(30, 64, 175)));
+                            ui.label(RichText::new(&pstate.local_code).size(26.0).strong().monospace().color(Color32::from_rgb(37, 99, 235)));
+                            let busy = self.state.pair_tx.lock().is_some();
+                            if pstate.awaiting_code {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("② 输入手机屏幕上显示的 6 位验证码:").size(12.5).color(Color32::from_rgb(30, 64, 175)));
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut self.pair_input).desired_width(110.0).char_limit(6).hint_text("000000"));
+                                    let ready = self.pair_input.trim().len() == 6;
+                                    if ui.add_enabled(ready, egui::Button::new("确认设备")).clicked() {
+                                        if let Some(tx) = self.state.pair_tx.lock().as_ref() {
+                                            let _ = tx.send(PairAction::Submit(self.pair_input.trim().to_string()));
+                                        }
+                                        self.pair_input.clear();
+                                    }
+                                    if ui.button("拒绝").clicked() {
+                                        if let Some(tx) = self.state.pair_tx.lock().as_ref() {
+                                            let _ = tx.send(PairAction::Reject);
+                                        }
+                                        self.pair_input.clear();
+                                    }
+                                });
+                            }
                             ui.label(RichText::new(&pstate.status_msg).size(12.0).color(Color32::from_rgb(30, 64, 175)));
+                            if !busy && ui.small_button("关闭").clicked() {
+                                *self.state.pairing.lock() = None;
+                            }
                         });
                 }
 
@@ -1271,11 +1333,15 @@ impl PocketFsApp {
                 } else {
                     for p in peers {
                         ui.horizontal(|ui| {
-                            let tag = if p.paired { "已配对" } else { "未配对" };
-                            let col = if p.paired { Color32::from_rgb(22, 163, 74) } else { Color32::from_rgb(217, 119, 6) };
+                            let connected = self.state.sessions.lock().contains_key(&p.device_id);
+                            let (tag, col) = if connected {
+                                ("已连接", Color32::from_rgb(22, 163, 74))
+                            } else {
+                                ("未连接", Color32::from_rgb(217, 119, 6))
+                            };
                             ui.label(RichText::new(format!("[{tag}]")).color(col).strong().size(12.0));
                             ui.label(RichText::new(format!("{} ({}) · {}", p.name, p.addr.ip(), p.channel)).size(12.5).color(Color32::from_rgb(31, 41, 55)));
-                            if !p.paired && ui.button("发起 6 位码配对").clicked() {
+                            if !connected && ui.button("连接（双端验证）").clicked() {
                                 self.state.start_pairing(p.clone());
                             }
                         });
@@ -1288,7 +1354,7 @@ impl PocketFsApp {
         ui.add_space(6.0);
 
         for (title, desc, badge, col) in [
-            ("EdgeLink v2 局域网 / 热点免 ADB 直连", "UDP :27204 多网卡发现 + X25519 鉴权", "SD", Color32::from_rgb(37, 99, 235)),
+            ("EdgeLink v2 局域网 / 热点免 ADB 直连", "UDP :27204 多网卡发现 · 双端一次性验证码 + AES-GCM 加密", "SD", Color32::from_rgb(37, 99, 235)),
             ("USB 网络共享 (RNDIS) 零配置快连", "免开发者选项，插线开共享即自动握手", "DL", Color32::from_rgb(5, 150, 105)),
             ("WinFsp 虚拟磁盘 (Z:\\<设备名>\\)", "固定路径直通手机相册与全部存储", "DIR", Color32::from_rgb(99, 102, 241)),
         ] {

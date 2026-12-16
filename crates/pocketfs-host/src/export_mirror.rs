@@ -278,10 +278,11 @@ fn is_readable_shared(path: &Path) -> bool {
 }
 
 fn stream_push_to_camera(fs: &CachedRemoteFs, local_path: &Path, fname: &str) -> anyhow::Result<()> {
-    let remote_path = format!("DCIM/Camera/{fname}");
     let _ = fs.create("DCIM", true, false);
     let _ = fs.create("DCIM/Camera", true, false);
-    fs.create(&remote_path, false, true)?;
+    // Never overwrite an existing photo/video on the phone: pick "name (1).ext" etc.
+    let remote_path = unique_remote_path(fs, "DCIM/Camera", fname)?;
+    fs.create(&remote_path, false, false)?;
 
     let mut file = File::open(local_path)?;
     let mut buf = vec![0u8; 1024 * 1024]; // 1 MiB streaming chunks
@@ -295,5 +296,28 @@ fn stream_push_to_camera(fs: &CachedRemoteFs, local_path: &Path, fname: &str) ->
         offset += n as u64;
     }
     fs.commit_close(&remote_path)?;
+    if let Ok(meta) = std::fs::metadata(local_path).and_then(|m| m.modified()) {
+        if let Ok(d) = meta.duration_since(std::time::UNIX_EPOCH) {
+            let _ = fs.set_mtime(&remote_path, d.as_millis() as u64);
+        }
+    }
     Ok(())
+}
+
+fn unique_remote_path(fs: &CachedRemoteFs, dir: &str, fname: &str) -> anyhow::Result<String> {
+    let first = format!("{dir}/{fname}");
+    if fs.stat(&first).is_err() {
+        return Ok(first);
+    }
+    let (stem, ext) = match fname.rfind('.') {
+        Some(i) if i > 0 => (&fname[..i], &fname[i..]),
+        _ => (fname, ""),
+    };
+    for n in 1..1000 {
+        let cand = format!("{dir}/{stem} ({n}){ext}");
+        if fs.stat(&cand).is_err() {
+            return Ok(cand);
+        }
+    }
+    anyhow::bail!("too many files named {fname} in {dir}")
 }

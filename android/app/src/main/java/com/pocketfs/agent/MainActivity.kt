@@ -1,12 +1,10 @@
 package com.pocketfs.agent
 
 import android.Manifest
-import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -69,12 +67,12 @@ class MainActivity : AppCompatActivity() {
     private val selectedFiles = linkedSetOf<File>()
     private val ioPool = Executors.newCachedThreadPool()
     private val indexer by lazy { StorageIndexer(Environment.getExternalStorageDirectory()) }
-    private var activePairDialog: AlertDialog? = null
     private val thumbCache = object : LruCache<String, Bitmap>(120) {}
 
-    private val pairReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            checkPendingPairRequests()
+    private val sessionListener: () -> Unit = {
+        runOnUiThread {
+            refreshStatus(null)
+            if (currentPage == Page.HOME && headerTitleView.text == "设备与连接") showConnectHub()
         }
     }
 
@@ -522,8 +520,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             true
         }
-        val trusted = edgeLink.listTrusted()
-        val pending = edgeLink.listPending()
+        val connected = edgeLink.sessions.list()
 
         // 1. 本机服务状态卡片
         val statusCard = LinearLayout(this).apply {
@@ -556,51 +553,9 @@ class MainActivity : AppCompatActivity() {
         })
         contentContainer.addView(statusCard)
 
-        // 2. 待确认的 6 位码配对请求（如有）
-        for (req in pending) {
-            val pairCard = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = roundBg("#EFF6FF", 18, "#93C5FD")
-                setPadding(dp(16), dp(14), dp(16), dp(14))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(12) }
-            }
-            pairCard.addView(TextView(this).apply {
-                text = "待确认电脑配对: ${req.pcName}"
-                textSize = 15f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#1E3A8A"))
-            })
-            pairCard.addView(TextView(this).apply {
-                text = "6 位安全校验码: ${req.sasCode}"
-                textSize = 20f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#2563EB"))
-                setPadding(0, dp(6), 0, dp(10))
-            })
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(pillBtn("允许挂载", "#2563EB", "#FFFFFF", null) {
-                edgeLink.approvePair(req.pcId)
-                Toast.makeText(this, "已信任 ${req.pcName}", Toast.LENGTH_SHORT).show()
-                showConnectHub()
-            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
-            row.addView(pillBtn("拒绝", "#FFFFFF", "#DC2626", "#FECACA") {
-                edgeLink.rejectPair(req.pcId)
-                showConnectHub()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    leftMargin = dp(8)
-                }
-            })
-            pairCard.addView(row)
-            contentContainer.addView(pairCard)
-        }
-
-        // 3. 已信任电脑列表卡片
+        // 2. 当前已连接的电脑（每次连接都需双端输入一次性验证码）
         contentContainer.addView(TextView(this).apply {
-            text = "已信任的电脑 (${trusted.size})"
+            text = "当前已连接的电脑 (${connected.size})"
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#6B7280"))
@@ -614,24 +569,23 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(14) }
         }
-        if (trusted.isEmpty()) {
+        if (connected.isEmpty()) {
             pcCard.addView(TextView(this).apply {
-                text = "暂无已配对电脑 — 在电脑端 PocketFS 点击「重扫」即可发起 6 位码免 ADB 配对"
+                text = "暂无电脑连接。在电脑端 PocketFS 点击「连接」后，两端会同时弹出 6 位一次性验证码，双方互相输入并确认后才会建立连接。"
                 textSize = 13f
                 setTextColor(Color.parseColor("#9CA3AF"))
                 setPadding(dp(16), dp(16), dp(16), dp(16))
             })
         } else {
-            trusted.forEachIndexed { idx, pc ->
+            connected.forEachIndexed { idx, pc ->
                 if (idx > 0) pcCard.addView(hairlineDivider())
                 pcCard.addView(
                     buildMenuRow(
-                        label = "${pc.pcName} · 点击移除信任",
+                        label = "${pc.peerName} (${pc.peerIp}) · 点击断开",
                         drawable = PocketIcons.badgeIcon(this, PocketIcons.Kind.LOGO, "#059669", 30),
                         onClick = {
-                            edgeLink.revokePc(pc.pcId)
-                            Toast.makeText(this, "已移除 ${pc.pcName}", Toast.LENGTH_SHORT).show()
-                            showConnectHub()
+                            edgeLink.sessions.revoke(pc.sessionId)
+                            Toast.makeText(this, "已断开 ${pc.peerName}", Toast.LENGTH_SHORT).show()
                         }
                     )
                 )
@@ -967,72 +921,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val filter = IntentFilter(PocketFsService.ACTION_PAIR_REQUEST)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(pairReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(pairReceiver, filter)
-        }
+        EdgeLinkHolder.get(this).sessions.listeners.add(sessionListener)
         refreshStatus(null)
-        checkPendingPairRequests()
     }
 
     override fun onPause() {
-        try {
-            unregisterReceiver(pairReceiver)
-        } catch (_: Exception) {
-        }
+        EdgeLinkHolder.get(this).sessions.listeners.remove(sessionListener)
         super.onPause()
-    }
-
-    private fun checkPendingPairRequests() {
-        val edgeLink = EdgeLinkHolder.get(this)
-        val pending = edgeLink.listPending().firstOrNull() ?: return
-        if (activePairDialog?.isShowing == true) return
-        activePairDialog = AlertDialog.Builder(this)
-            .setTitle("EdgeLink v2 挂载配对请求")
-            .setMessage(
-                "电脑「${pending.pcName}」请求挂载手机存储为虚拟磁盘。\n\n" +
-                    "请核对电脑端显示的 6 位安全校验码：\n\n" +
-                    "        ${pending.sasCode}\n\n" +
-                    "确认一致后点击「允许挂载 / 信任此电脑」。"
-            )
-            .setCancelable(false)
-            .setPositiveButton("允许挂载 / 信任此电脑") { _, _ ->
-                edgeLink.approvePair(pending.pcId)
-                Toast.makeText(this, "已信任 ${pending.pcName}", Toast.LENGTH_SHORT).show()
-                activePairDialog = null
-                checkPendingPairRequests()
-            }
-            .setNegativeButton("拒绝") { _, _ ->
-                edgeLink.rejectPair(pending.pcId)
-                activePairDialog = null
-                checkPendingPairRequests()
-            }
-            .show()
-    }
-
-    private fun showTrustedPcsDialog() {
-        val edgeLink = EdgeLinkHolder.get(this)
-        val list = edgeLink.listTrusted()
-        if (list.isEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle("已信任的电脑 (EdgeLink v2)")
-                .setMessage("暂无已配对的电脑。\n\n设备 ID: ${edgeLink.deviceId}\n请在电脑端 PocketFS 点击「重扫」并在「协同/镜像」发起 6 位码配对。")
-                .setPositiveButton("确定", null)
-                .show()
-            return
-        }
-        val labels = list.map { "${it.pcName} (${it.pcId}) [点击取消信任]" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("已信任的电脑 (${list.size})")
-            .setItems(labels) { _, which ->
-                val target = list[which]
-                edgeLink.revokePc(target.pcId)
-                Toast.makeText(this, "已移除 ${target.pcName}", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("关闭", null)
-            .show()
     }
 
     private fun startPeerReceiveService() {
@@ -1133,6 +1028,8 @@ class MainActivity : AppCompatActivity() {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            // Without this, connection-verification and file-offer popups cannot be shown.
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         val missing = perms.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
@@ -1174,7 +1071,7 @@ class MainActivity : AppCompatActivity() {
                 val url = "http://${info.hostIp}:${WebShareServer.DEFAULT_PORT}/"
                 val pin = WebShareServer.sessionPin
                 NfcNdefHceService.currentShareUrl = url
-                showInfoBanner("临时热点已开启: ${info.ssid} | 4位安全码: $pin\n接收页: $url")
+                showInfoBanner("临时热点已开启: ${info.ssid} | 6位安全码: $pin\n接收页: $url")
                 showHotspotQrDialog(info, url, pin)
             },
             onError = { err ->
@@ -1200,7 +1097,7 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(12) }
         }
         pinCard.addView(TextView(this).apply {
-            text = "4 位安全验证码: $pin"
+            text = "6 位安全验证码: $pin"
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#1D4ED8"))
@@ -1246,9 +1143,10 @@ class MainActivity : AppCompatActivity() {
             .setTitle("热点二维码极速直连")
             .setView(scroll)
             .setPositiveButton("保持开启", null)
-            .setNegativeButton("关闭临时热点") { _, _ ->
+            .setNegativeButton("结束分享并关闭热点") { _, _ ->
+                WebShareServer.stop()
                 LocalHotspotManager.stop()
-                showInfoBanner("临时热点已关闭。")
+                showInfoBanner("分享已结束，临时热点已关闭。")
             }
             .show()
     }
@@ -1337,7 +1235,10 @@ class MainActivity : AppCompatActivity() {
                 cm.setPrimaryClip(ClipData.newPlainText("PocketFS Share", url))
                 Toast.makeText(this, "已复制直传链接", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("关闭", null)
+            .setNegativeButton("结束分享") { _, _ ->
+                WebShareServer.stop()
+                showInfoBanner("网页直传已结束。")
+            }
             .show()
     }
 
@@ -1347,9 +1248,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             true
         }
-        val pairedCount = EdgeLinkHolder.get(this).listTrusted().size
+        val connectedCount = EdgeLinkHolder.get(this).sessions.list().size
         statusView.text = buildString {
-            append("${Build.MODEL} · 无线挂载 :19600 运行中 · 已信任电脑 $pairedCount 台 · ")
+            append("${Build.MODEL} · 无线挂载 :19600 运行中 · 已连接电脑 $connectedCount 台 · ")
             append(if (hasAllFiles) "文件权限已开启" else "请点击右上角「授权」")
             if (extra != null) append("\n$extra")
         }

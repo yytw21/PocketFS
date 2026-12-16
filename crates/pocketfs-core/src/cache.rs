@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
@@ -54,12 +54,39 @@ struct CachedDir {
     expires_at: Instant,
 }
 
-type ChunkKey = (String, u64);
-type InflightEntry = Arc<(Mutex<Option<Result<Arc<Vec<u8>>, String>>>, Condvar)>;
+/// (path, file version, chunk index). The version folds in the file size, mtime and a
+/// local mutation generation, so a changed file never hits chunks of its old content.
+type ChunkKey = (String, u64, u64);
+type InflightEntry = Arc<(Mutex<Option<Result<Arc<Vec<u8>>, FsError>>>, Condvar)>;
 
 struct PrefetchReq {
     path: String,
+    version: u64,
     chunk_idx: u64,
+}
+
+/// FsError holds an io::Error, which is not Clone; rebuild an equivalent value so
+/// singleflight followers see the same error kind (NotFound stays NotFound).
+fn clone_err(e: &FsError) -> FsError {
+    match e {
+        FsError::NotFound => FsError::NotFound,
+        FsError::PermissionDenied => FsError::PermissionDenied,
+        FsError::AlreadyExists => FsError::AlreadyExists,
+        FsError::NotADirectory => FsError::NotADirectory,
+        FsError::IsADirectory => FsError::IsADirectory,
+        FsError::DirectoryNotEmpty => FsError::DirectoryNotEmpty,
+        FsError::InvalidArgument => FsError::InvalidArgument,
+        FsError::RemoteIo => FsError::RemoteIo,
+        FsError::Transport(io) => FsError::Transport(std::io::Error::new(io.kind(), io.to_string())),
+        FsError::Protocol(m) => FsError::Protocol(m.clone()),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub struct CachedRemoteFs {
@@ -69,7 +96,9 @@ pub struct CachedRemoteFs {
     dir_cache: Mutex<LruCache<String, CachedDir>>,
     chunk_cache: Mutex<LruCache<ChunkKey, Arc<Vec<u8>>>>,
     inflight: Mutex<HashMap<ChunkKey, InflightEntry>>,
-    last_chunk: Mutex<HashMap<String, u64>>,
+    last_chunk: Mutex<LruCache<String, u64>>,
+    generations: Mutex<HashMap<String, u64>>,
+    gen_counter: AtomicU64,
     prefetch_tx: mpsc::SyncSender<PrefetchReq>,
     // Counters
     chunk_hits: AtomicU64,
@@ -96,7 +125,9 @@ impl CachedRemoteFs {
             )),
             cfg,
             inflight: Mutex::new(HashMap::new()),
-            last_chunk: Mutex::new(HashMap::new()),
+            last_chunk: Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
+            generations: Mutex::new(HashMap::new()),
+            gen_counter: AtomicU64::new(1),
             prefetch_tx: tx,
             chunk_hits: AtomicU64::new(0),
             chunk_misses: AtomicU64::new(0),
@@ -121,7 +152,7 @@ impl CachedRemoteFs {
                     };
                     let Ok(req) = req else { break };
                     let Some(fs) = fs_weak.upgrade() else { break };
-                    let _ = fs.fetch_chunk_if_absent(&req.path, req.chunk_idx);
+                    let _ = fs.fetch_chunk_if_absent(&req.path, req.version, req.chunk_idx);
                 });
         }
 
@@ -252,22 +283,36 @@ impl CachedRemoteFs {
         Ok(entries)
     }
 
-    fn fetch_chunk_if_absent(&self, norm_path: &str, chunk_idx: u64) -> Result<(), FsError> {
-        let key = (norm_path.to_string(), chunk_idx);
+    fn file_version(&self, norm: &str, st: &StatInfo) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let gen = self.generations.lock().get(norm).copied().unwrap_or(0);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (gen, st.size, st.mtime_ms).hash(&mut h);
+        h.finish()
+    }
+
+    fn bump_generation(&self, norm: &str) {
+        let g = self.gen_counter.fetch_add(1, Ordering::Relaxed);
+        self.generations.lock().insert(norm.to_string(), g);
+    }
+
+    fn fetch_chunk_if_absent(&self, norm_path: &str, version: u64, chunk_idx: u64) -> Result<(), FsError> {
+        let key = (norm_path.to_string(), version, chunk_idx);
         if self.chunk_cache.lock().contains(&key) {
             return Ok(());
         }
-        let _ = self.get_or_fetch_chunk(norm_path, chunk_idx, false)?;
+        let _ = self.get_or_fetch_chunk(norm_path, version, chunk_idx, false)?;
         Ok(())
     }
 
     fn get_or_fetch_chunk(
         &self,
         norm_path: &str,
+        version: u64,
         chunk_idx: u64,
         count_stats: bool,
     ) -> Result<Arc<Vec<u8>>, FsError> {
-        let key = (norm_path.to_string(), chunk_idx);
+        let key = (norm_path.to_string(), version, chunk_idx);
         if let Some(data) = self.chunk_cache.lock().get(&key).cloned() {
             if count_stats {
                 self.chunk_hits.fetch_add(1, Ordering::Relaxed);
@@ -297,7 +342,7 @@ impl CachedRemoteFs {
             }
             return match guard.as_ref().unwrap() {
                 Ok(data) => Ok(Arc::clone(data)),
-                Err(msg) => Err(FsError::Protocol(msg.clone())),
+                Err(e) => Err(clone_err(e)),
             };
         }
 
@@ -308,67 +353,64 @@ impl CachedRemoteFs {
         let offset = chunk_idx * (self.cfg.chunk_size as u64);
         let res = self
             .client
-            .read_range(norm_path, offset, self.cfg.chunk_size as u32);
-
-        let result_arc = match res {
-            Ok(bytes) => {
+            .read_range(norm_path, offset, self.cfg.chunk_size as u32)
+            .map(|bytes| {
                 self.bytes_fetched_remote
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 let arc = Arc::new(bytes);
-                if !arc.is_empty() {
+                // Only cache if the file was not modified locally while we were fetching.
+                let still_current = self
+                    .stat_cache
+                    .lock()
+                    .peek(norm_path)
+                    .and_then(|s| s.info.as_ref().map(|i| self.file_version(norm_path, i) == version))
+                    .unwrap_or(true);
+                if !arc.is_empty() && still_current {
                     self.chunk_cache.lock().put(key.clone(), Arc::clone(&arc));
                 }
-                Ok(arc)
-            }
-            Err(e) => Err(e.to_string()),
-        };
+                arc
+            });
 
         {
             let mut guard = entry.0.lock();
-            *guard = Some(result_arc.clone());
+            *guard = Some(match &res {
+                Ok(a) => Ok(Arc::clone(a)),
+                Err(e) => Err(clone_err(e)),
+            });
             entry.1.notify_all();
         }
         self.inflight.lock().remove(&key);
-
-        match result_arc {
-            Ok(data) => Ok(data),
-            Err(msg) => Err(FsError::Protocol(msg)),
-        }
+        res
     }
 
-    fn maybe_prefetch(&self, norm_path: &str, current_chunk: u64, file_len_hint: Option<u64>) {
+    fn maybe_prefetch(&self, norm_path: &str, version: u64, current_chunk: u64, file_len: u64) {
         if self.cfg.prefetch_chunks == 0 {
             return;
         }
         let should_prefetch = {
             let mut lc = self.last_chunk.lock();
-            let prev = lc.insert(norm_path.to_string(), current_chunk);
+            let prev = lc.put(norm_path.to_string(), current_chunk);
             match prev {
                 Some(p) => current_chunk == p + 1,
                 None => current_chunk == 0,
             }
         };
-
         if !should_prefetch {
             return;
         }
 
         for delta in 1..=(self.cfg.prefetch_chunks as u64) {
             let next_chunk = current_chunk + delta;
-            if let Some(len) = file_len_hint {
-                if next_chunk * (self.cfg.chunk_size as u64) >= len {
-                    break;
-                }
+            if next_chunk * (self.cfg.chunk_size as u64) >= file_len {
+                break;
             }
-            let key = (norm_path.to_string(), next_chunk);
-            if self.chunk_cache.lock().contains(&key) {
-                continue;
-            }
-            if self.inflight.lock().contains_key(&key) {
+            let key = (norm_path.to_string(), version, next_chunk);
+            if self.chunk_cache.lock().contains(&key) || self.inflight.lock().contains_key(&key) {
                 continue;
             }
             let _ = self.prefetch_tx.try_send(PrefetchReq {
                 path: norm_path.to_string(),
+                version,
                 chunk_idx: next_chunk,
             });
         }
@@ -380,35 +422,32 @@ impl CachedRemoteFs {
             return Ok(0);
         }
         let norm = Self::normalize_path(path);
-        let chunk_sz = self.cfg.chunk_size as u64;
-        let file_len_hint = self
-            .stat_cache
-            .lock()
-            .peek(&norm)
-            .and_then(|s| s.info.as_ref().map(|i| i.size));
-
-        if let Some(len) = file_len_hint {
-            if offset >= len {
-                return Ok(0);
-            }
+        let st = self.stat(&norm)?;
+        if st.is_dir {
+            return Err(FsError::IsADirectory);
         }
+        if offset >= st.size {
+            return Ok(0);
+        }
+        let version = self.file_version(&norm, &st);
+        let chunk_sz = self.cfg.chunk_size as u64;
+        let want = (out.len() as u64).min(st.size - offset) as usize;
 
         let mut total_copied = 0usize;
         let mut cur_off = offset;
         let mut last_fetched_chunk = None;
 
-        while total_copied < out.len() {
+        while total_copied < want {
             let chunk_idx = cur_off / chunk_sz;
             let in_chunk_off = (cur_off % chunk_sz) as usize;
-            let chunk = self.get_or_fetch_chunk(&norm, chunk_idx, true)?;
+            let chunk = self.get_or_fetch_chunk(&norm, version, chunk_idx, true)?;
             last_fetched_chunk = Some(chunk_idx);
 
             if in_chunk_off >= chunk.len() {
                 break;
             }
             let avail = chunk.len() - in_chunk_off;
-            let need = out.len() - total_copied;
-            let take = avail.min(need);
+            let take = avail.min(want - total_copied);
             out[total_copied..total_copied + take]
                 .copy_from_slice(&chunk[in_chunk_off..in_chunk_off + take]);
             total_copied += take;
@@ -420,7 +459,7 @@ impl CachedRemoteFs {
         }
 
         if let Some(c) = last_fetched_chunk {
-            self.maybe_prefetch(&norm, c, file_len_hint);
+            self.maybe_prefetch(&norm, version, c, st.size);
         }
 
         self.bytes_served
@@ -432,39 +471,85 @@ impl CachedRemoteFs {
         let norm = Self::normalize_path(path);
         let mut written_total = 0usize;
         let max_slice = 4 * 1024 * 1024;
-        while written_total < data.len() {
-            let end = (written_total + max_slice).min(data.len());
-            let w = self.client.write_range(
-                &norm,
-                offset + written_total as u64,
-                &data[written_total..end],
-            )? as usize;
-            written_total += w;
-            if w == 0 {
-                break;
+        let result = (|| {
+            while written_total < data.len() {
+                let end = (written_total + max_slice).min(data.len());
+                let w = self.client.write_range(
+                    &norm,
+                    offset + written_total as u64,
+                    &data[written_total..end],
+                )? as usize;
+                written_total += w;
+                if w == 0 {
+                    break;
+                }
+            }
+            Ok::<(), FsError>(())
+        })();
+
+        // Invalidate even on partial failure: some bytes may have landed.
+        self.bump_generation(&norm);
+        self.invalidate_all_chunks_for(&norm);
+        self.note_local_write(&norm, offset + written_total as u64);
+        result?;
+        Ok(written_total)
+    }
+
+    /// Keeps the cached stat in sync with our own write instead of dropping it, so the
+    /// WinFsp write callback does not need a remote STAT round trip per write.
+    fn note_local_write(&self, norm: &str, end_off: u64) {
+        {
+            let mut sc = self.stat_cache.lock();
+            let mut drop_entry = true;
+            if let Some(entry) = sc.get_mut(norm) {
+                if let Some(info) = entry.info.as_mut() {
+                    info.size = info.size.max(end_off);
+                    info.mtime_ms = now_ms();
+                    drop_entry = false;
+                }
+            }
+            if drop_entry {
+                sc.pop(norm);
             }
         }
+        self.dir_cache.lock().pop(&Self::parent_path(norm));
+    }
 
-        self.invalidate_chunks_range(&norm, offset, data.len() as u64);
-        self.invalidate_meta(&norm);
-        Ok(written_total)
+    fn store_stat(&self, norm: &str, info: &StatInfo) {
+        self.stat_cache.lock().put(
+            norm.to_string(),
+            CachedStat {
+                info: Some(info.clone()),
+                expires_at: Instant::now() + self.cfg.stat_ttl,
+            },
+        );
     }
 
     pub fn create(&self, path: &str, is_dir: bool, truncate: bool) -> Result<StatInfo, FsError> {
         let norm = Self::normalize_path(path);
         let info = self.client.create(&norm, is_dir, truncate)?;
-        if truncate && !is_dir {
-            self.invalidate_all_chunks_for(&norm);
-        }
+        self.bump_generation(&norm);
+        self.invalidate_all_chunks_for(&norm);
         self.invalidate_meta(&norm);
+        self.store_stat(&norm, &info);
         Ok(info)
     }
 
     pub fn truncate(&self, path: &str, size: u64) -> Result<StatInfo, FsError> {
         let norm = Self::normalize_path(path);
         let info = self.client.truncate(&norm, size)?;
+        self.bump_generation(&norm);
         self.invalidate_all_chunks_for(&norm);
         self.invalidate_meta(&norm);
+        self.store_stat(&norm, &info);
+        Ok(info)
+    }
+
+    pub fn set_mtime(&self, path: &str, mtime_ms: u64) -> Result<StatInfo, FsError> {
+        let norm = Self::normalize_path(path);
+        let info = self.client.set_mtime(&norm, mtime_ms)?;
+        self.invalidate_meta(&norm);
+        self.store_stat(&norm, &info);
         Ok(info)
     }
 
@@ -477,15 +562,15 @@ impl CachedRemoteFs {
         let norm = Self::normalize_path(path);
         let info = self.client.commit_close(&norm)?;
         self.invalidate_meta(&norm);
+        self.store_stat(&norm, &info);
         Ok(info)
     }
 
     pub fn delete(&self, path: &str) -> Result<(), FsError> {
         let norm = Self::normalize_path(path);
-        self.client.delete(&norm)?;
-        self.invalidate_all_chunks_for(&norm);
-        self.invalidate_meta(&norm);
-        Ok(())
+        let res = self.client.delete(&norm);
+        self.invalidate_tree(&norm);
+        res
     }
 
     pub fn rename(
@@ -496,13 +581,13 @@ impl CachedRemoteFs {
     ) -> Result<(), FsError> {
         let old_norm = Self::normalize_path(old_path);
         let new_norm = Self::normalize_path(new_path);
-        self.client
-            .rename(&old_norm, &new_norm, replace_if_exists)?;
-        self.invalidate_all_chunks_for(&old_norm);
-        self.invalidate_all_chunks_for(&new_norm);
-        self.invalidate_meta(&old_norm);
-        self.invalidate_meta(&new_norm);
-        Ok(())
+        let res = self
+            .client
+            .rename(&old_norm, &new_norm, replace_if_exists);
+        // Directory renames move every descendant: drop the whole subtree on both sides.
+        self.invalidate_tree(&old_norm);
+        self.invalidate_tree(&new_norm);
+        res
     }
 
     pub fn statfs(&self) -> Result<StatFsInfo, FsError> {
@@ -519,27 +604,62 @@ impl CachedRemoteFs {
 
     fn invalidate_meta(&self, norm: &str) {
         let parent = Self::parent_path(norm);
+        self.stat_cache.lock().pop(norm);
+        let mut dc = self.dir_cache.lock();
+        dc.pop(norm);
+        dc.pop(&parent);
+    }
+
+    fn in_tree(candidate: &str, root: &str) -> bool {
+        root.is_empty()
+            || candidate == root
+            || (candidate.len() > root.len()
+                && candidate.starts_with(root)
+                && candidate.as_bytes()[root.len()] == b'/')
+    }
+
+    fn invalidate_tree(&self, norm: &str) {
+        self.bump_generation(norm);
         {
             let mut sc = self.stat_cache.lock();
-            sc.pop(norm);
+            let keys: Vec<String> = sc
+                .iter()
+                .filter(|(k, _)| Self::in_tree(k, norm))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                sc.pop(&k);
+            }
         }
         {
             let mut dc = self.dir_cache.lock();
-            dc.pop(norm);
-            dc.pop(&parent);
+            let keys: Vec<String> = dc
+                .iter()
+                .filter(|(k, _)| Self::in_tree(k, norm))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                dc.pop(&k);
+            }
+            dc.pop(&Self::parent_path(norm));
         }
-    }
-
-    fn invalidate_chunks_range(&self, norm: &str, offset: u64, len: u64) {
-        if len == 0 {
-            return;
+        {
+            let mut cc = self.chunk_cache.lock();
+            let keys: Vec<ChunkKey> = cc
+                .iter()
+                .filter(|((p, _, _), _)| Self::in_tree(p, norm))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                cc.pop(&k);
+            }
         }
-        let chunk_sz = self.cfg.chunk_size as u64;
-        let start_chunk = offset / chunk_sz;
-        let end_chunk = (offset + len - 1) / chunk_sz;
-        let mut cc = self.chunk_cache.lock();
-        for idx in start_chunk..=end_chunk {
-            cc.pop(&(norm.to_string(), idx));
+        let mut gens = self.generations.lock();
+        let g = self.gen_counter.fetch_add(1, Ordering::Relaxed);
+        for (k, v) in gens.iter_mut() {
+            if Self::in_tree(k, norm) {
+                *v = g;
+            }
         }
     }
 
@@ -547,11 +667,34 @@ impl CachedRemoteFs {
         let mut cc = self.chunk_cache.lock();
         let keys: Vec<ChunkKey> = cc
             .iter()
-            .filter(|((p, _), _)| p == norm)
+            .filter(|((p, _, _), _)| p == norm)
             .map(|(k, _)| k.clone())
             .collect();
         for k in keys {
             cc.pop(&k);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_membership() {
+        assert!(CachedRemoteFs::in_tree("DCIM/a.jpg", "DCIM"));
+        assert!(CachedRemoteFs::in_tree("DCIM", "DCIM"));
+        assert!(!CachedRemoteFs::in_tree("DCIM2/a.jpg", "DCIM"));
+        assert!(CachedRemoteFs::in_tree("anything", ""));
+    }
+
+    #[test]
+    fn clone_err_keeps_kind() {
+        assert!(matches!(clone_err(&FsError::NotFound), FsError::NotFound));
+        let io = FsError::Transport(std::io::Error::new(std::io::ErrorKind::TimedOut, "x"));
+        match clone_err(&io) {
+            FsError::Transport(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+            _ => panic!(),
         }
     }
 }

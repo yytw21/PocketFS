@@ -3,6 +3,8 @@ package com.pocketfs.agent
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.os.Build
+import android.util.Log
 import android.provider.MediaStore
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -20,8 +22,10 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class PocketFsServer(
     private val bindHost: String,
@@ -29,13 +33,18 @@ class PocketFsServer(
     private val rootDir: File,
     private val deviceLabel: String = "Android",
     private val context: Context? = null,
-    private val edgeLink: EdgeLinkManager? = null
+    private val sessions: SessionRegistry,
+    /** false for the headless ADB agent: it has no UI to show the verification popup. */
+    private val allowHandshake: Boolean = context != null
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
     private val reaper: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val indexer = StorageIndexer(rootDir)
+    private val connectionSlots = Semaphore(MAX_CONNECTIONS)
+    private val activeAuthed = AtomicInteger(0)
+    private val rejectCooldown = ConcurrentHashMap<String, Long>()
 
     private data class WriteHandleEntry(
         val file: File,
@@ -48,6 +57,19 @@ class PocketFsServer(
 
     @Volatile
     var onMediaCommittedListener: ((String) -> Unit)? = null
+
+    /** Number of authenticated connections changed; the service uses it to hold wake locks only while in use. */
+    @Volatile
+    var onActiveConnectionsChanged: ((Int) -> Unit)? = null
+
+    companion object {
+        private const val TAG = "PocketFS"
+        private const val MAX_CONNECTIONS = 48
+        private const val PREAUTH_TIMEOUT_MS = 30_000
+        private const val IDLE_TIMEOUT_MS = 10 * 60_000
+        private const val HANDSHAKE_USER_TIMEOUT_S = 180L
+        private const val REJECT_COOLDOWN_MS = 30_000L
+    }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -65,10 +87,6 @@ class PocketFsServer(
                     if (writeHandles.remove(key, entry)) {
                         synchronized(entry) {
                             try {
-                                if (entry.dirty) {
-                                    entry.raf.fd.sync()
-                                    entry.dirty = false
-                                }
                                 entry.raf.close()
                             } catch (_: IOException) {
                             }
@@ -82,10 +100,23 @@ class PocketFsServer(
             while (running.get()) {
                 try {
                     val client = ss.accept()
+                    if (!connectionSlots.tryAcquire()) {
+                        try {
+                            client.close()
+                        } catch (_: IOException) {
+                        }
+                        continue
+                    }
                     client.tcpNoDelay = true
                     client.receiveBufferSize = 512 * 1024
                     client.sendBufferSize = 512 * 1024
-                    pool.execute { handleClient(client) }
+                    pool.execute {
+                        try {
+                            handleClient(client)
+                        } finally {
+                            connectionSlots.release()
+                        }
+                    }
                 } catch (_: IOException) {
                     if (!running.get()) break
                 }
@@ -113,11 +144,93 @@ class PocketFsServer(
         pool.shutdownNow()
     }
 
+    /** Per-connection handshake state (PC = initiator, phone = responder). */
+    private class HsState(
+        val pcName: String,
+        val pcInfo: String,
+        val commit: ByteArray,
+        val phoneName: String,
+        val phoneInfo: String,
+        val kp: SecureSession.KeyPair,
+        val nPhone: ByteArray
+    ) {
+        var key: ByteArray? = null
+        var pending: PendingHandshake? = null
+    }
+
+    private class ConnState {
+        var tx: CipherState? = null
+        var rx: CipherState? = null
+        var session: PcSession? = null
+        var hs: HsState? = null
+        var resumeSid: String? = null
+        var resumeCn: ByteArray? = null
+        var resumeSn: ByteArray? = null
+        val authenticated get() = session != null && rx != null
+    }
+
+    private fun readFrame(input: DataInputStream, st: ConnState): Triple<Byte, Int, ByteArray>? {
+        val rx = st.rx
+        val frame: ByteArray
+        if (rx != null) {
+            val len = try {
+                Integer.reverseBytes(input.readInt())
+            } catch (_: EOFException) {
+                return null
+            }
+            if (len < 13 + 16 || len > Protocol.MAX_RECORD_LEN) return null
+            val ct = ByteArray(len)
+            input.readFully(ct)
+            frame = rx.open(ct) ?: return null // tampered / replayed record: drop the connection
+        } else {
+            val header = ByteArray(13)
+            try {
+                input.readFully(header)
+            } catch (_: EOFException) {
+                return null
+            }
+            val bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+            bb.position(9)
+            val len = bb.int
+            if (len < 0 || len > Protocol.MAX_PREAUTH_PAYLOAD_LEN) return null
+            val payload = ByteArray(len)
+            if (len > 0) input.readFully(payload)
+            frame = header + payload
+        }
+        if (frame.size < 13) return null
+        for (i in 0 until 4) if (frame[i] != Protocol.MAGIC[i]) return null
+        val bb = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
+        bb.position(4)
+        val op = bb.get()
+        val reqId = bb.int
+        val payloadLen = bb.int
+        if (payloadLen < 0 || payloadLen != frame.size - 13) return null
+        return Triple(op, reqId, frame.copyOfRange(13, frame.size))
+    }
+
+    private fun writeFrame(output: BufferedOutputStream, st: ConnState, status: Byte, reqId: Int, resp: ByteArray) {
+        val plain = ByteBuffer.allocate(13 + resp.size).order(ByteOrder.LITTLE_ENDIAN)
+        plain.put(Protocol.MAGIC)
+        plain.put(status)
+        plain.putInt(reqId)
+        plain.putInt(resp.size)
+        plain.put(resp)
+        val tx = st.tx
+        if (tx != null) {
+            val ct = tx.seal(plain.array())
+            output.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(ct.size).array())
+            output.write(ct)
+        } else {
+            output.write(plain.array())
+        }
+        output.flush()
+    }
+
     private fun handleClient(socket: Socket) {
         var cachedPath: String? = null
         var cachedRaf: RandomAccessFile? = null
-        // Loopback (127.0.0.1) ADB tunnel is trusted; LAN/Hotspot requires OP_AUTH when edgeLink != null
-        var authenticated = socket.inetAddress.isLoopbackAddress || edgeLink == null
+        val st = ConnState()
+        val peerIp = socket.inetAddress.hostAddress ?: "unknown"
 
         fun closeCachedRaf() {
             try {
@@ -129,110 +242,208 @@ class PocketFsServer(
         }
 
         try {
+            socket.soTimeout = PREAUTH_TIMEOUT_MS
             socket.use { s ->
                 val input = DataInputStream(BufferedInputStream(s.getInputStream(), 65536))
                 val output = BufferedOutputStream(s.getOutputStream(), 65536)
-                val headerBuf = ByteArray(13)
 
                 while (running.get()) {
-                    try {
-                        input.readFully(headerBuf)
-                    } catch (_: EOFException) {
-                        break
-                    }
-
-                    if (headerBuf[0] != Protocol.MAGIC[0] ||
-                        headerBuf[1] != Protocol.MAGIC[1] ||
-                        headerBuf[2] != Protocol.MAGIC[2] ||
-                        headerBuf[3] != Protocol.MAGIC[3]
-                    ) {
-                        break
-                    }
-
-                    val bb = ByteBuffer.wrap(headerBuf).order(ByteOrder.LITTLE_ENDIAN)
-                    bb.position(4)
-                    val op = bb.get()
-                    val reqId = bb.int
-                    val payloadLen = bb.int
-                    if (payloadLen < 0 || payloadLen > Protocol.MAX_PAYLOAD_LEN) {
-                        break
-                    }
-
-                    val payload = ByteArray(payloadLen)
-                    if (payloadLen > 0) {
-                        input.readFully(payload)
-                    }
+                    val (op, reqId, payload) = readFrame(input, st) ?: break
+                    var switchToSecure: Pair<ByteArray, ByteArray>? = null
 
                     val (status, resp) = try {
-                        if (op == Protocol.OP_AUTH) {
-                            val ok = handleAuth(payload)
-                            if (ok) {
-                                authenticated = true
-                                Protocol.STATUS_OK to "AUTH_OK".toByteArray(StandardCharsets.UTF_8)
-                            } else {
-                                Protocol.STATUS_EACCES to ByteArray(0)
-                            }
-                        } else if (!authenticated &&
-                            op != Protocol.OP_PING &&
-                            op != Protocol.OP_PAIR_INIT &&
-                            op != Protocol.OP_PAIR_STATUS
-                        ) {
-                            Protocol.STATUS_EACCES to ByteArray(0)
-                        } else {
-                            dispatch(op, payload, { path ->
-                                if (cachedPath == path && cachedRaf != null) {
-                                    cachedRaf!!
-                                } else {
-                                    closeCachedRaf()
-                                    val f = resolveExistingOrPending(path)
-                                        ?: throw SecurityException("Invalid path")
-                                    val raf = RandomAccessFile(f, "r")
-                                    cachedPath = path
-                                    cachedRaf = raf
-                                    raf
+                        if (!st.authenticated) {
+                            when (op) {
+                                Protocol.OP_PING -> Protocol.STATUS_OK to "PONG".toByteArray(StandardCharsets.UTF_8)
+                                Protocol.OP_HS_HELLO -> handleHsHello(st, payload, peerIp)
+                                Protocol.OP_HS_REVEAL -> handleHsReveal(st, payload, peerIp)
+                                Protocol.OP_HS_CONFIRM -> handleHsConfirm(st, payload, peerIp)
+                                Protocol.OP_RESUME_INIT -> handleResumeInit(st, payload)
+                                Protocol.OP_RESUME_PROOF -> {
+                                    val r = handleResumeProof(st, payload)
+                                    if (r.first == Protocol.STATUS_OK) {
+                                        val sess = st.session!!
+                                        switchToSecure = SecureSession.connectionKeys(sess.key, st.resumeCn!!, st.resumeSn!!)
+                                    }
+                                    r
                                 }
-                            }, {
-                                closeCachedRaf()
-                            })
+                                else -> Protocol.STATUS_EACCES to ByteArray(0)
+                            }
+                        } else {
+                            st.session?.lastUsedMs = System.currentTimeMillis()
+                            if (op == Protocol.OP_PING) {
+                                Protocol.STATUS_OK to "PONG:$deviceLabel".toByteArray(StandardCharsets.UTF_8)
+                            } else {
+                                dispatch(op, payload, { path ->
+                                    if (cachedPath == path && cachedRaf != null) {
+                                        cachedRaf!!
+                                    } else {
+                                        closeCachedRaf()
+                                        val f = resolveExistingOrPending(path)
+                                            ?: throw SecurityException("Invalid path")
+                                        val raf = RandomAccessFile(f, "r")
+                                        cachedPath = path
+                                        cachedRaf = raf
+                                        raf
+                                    }
+                                }, {
+                                    closeCachedRaf()
+                                })
+                            }
                         }
                     } catch (_: SecurityException) {
                         Protocol.STATUS_EACCES to ByteArray(0)
-                    } catch (_: IllegalArgumentException) {
-                        Protocol.STATUS_EINVAL to ByteArray(0)
                     } catch (_: IOException) {
                         closeCachedRaf()
                         Protocol.STATUS_EIO to ByteArray(0)
+                    } catch (e: RuntimeException) {
+                        // Malformed payloads (BufferUnderflowException etc.) must never escape the
+                        // thread: an uncaught exception kills the whole app process on Android.
+                        Log.w(TAG, "bad request op=$op from $peerIp: ${e.javaClass.simpleName}")
+                        Protocol.STATUS_EINVAL to ByteArray(0)
                     }
 
-                    val respHeader = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
-                    respHeader.put(Protocol.MAGIC)
-                    respHeader.put(status)
-                    respHeader.putInt(reqId)
-                    respHeader.putInt(resp.size)
-                    output.write(respHeader.array())
-                    if (resp.isNotEmpty()) {
-                        output.write(resp)
+                    writeFrame(output, st, status, reqId, resp)
+
+                    switchToSecure?.let { (c2s, s2c) ->
+                        st.rx = CipherState(c2s)
+                        st.tx = CipherState(s2c)
+                        st.session!!.sockets.add(s)
+                        s.soTimeout = IDLE_TIMEOUT_MS
+                        onActiveConnectionsChanged?.invoke(activeAuthed.incrementAndGet())
                     }
-                    output.flush()
+                    if (!st.authenticated && status != Protocol.STATUS_OK &&
+                        (op == Protocol.OP_RESUME_PROOF || op == Protocol.OP_HS_CONFIRM)
+                    ) {
+                        break
+                    }
                 }
             }
         } catch (_: IOException) {
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "connection from $peerIp aborted", e)
         } finally {
             closeCachedRaf()
+            st.hs?.pending?.let { HandshakeRegistry.finish(it) }
+            st.session?.let { sess ->
+                if (sess.sockets.remove(socket)) {
+                    onActiveConnectionsChanged?.invoke(activeAuthed.decrementAndGet())
+                }
+            }
         }
     }
 
-    private fun handleAuth(payload: ByteArray): Boolean {
-        val el = edgeLink ?: return true
+    private fun handleHsHello(st: ConnState, payload: ByteArray, peerIp: String): Pair<Byte, ByteArray> {
+        if (!allowHandshake || st.hs != null) return Protocol.STATUS_EACCES to ByteArray(0)
+        val until = rejectCooldown[peerIp]
+        if (until != null && until > System.currentTimeMillis()) return Protocol.STATUS_EACCES to ByteArray(0)
         val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
-        val pcId = readString(bb)
-        if (bb.remaining() < 12 + 32) return false
-        val nonce = ByteArray(12)
-        bb.get(nonce)
-        val tag = ByteArray(32)
-        bb.get(tag)
-        return el.verifyAuth(pcId, nonce, tag)
+        val pcName = sanitizeLabel(readString(bb), 48)
+        val pcInfo = sanitizeLabel(readString(bb), 96)
+        if (bb.remaining() < 32) return Protocol.STATUS_EINVAL to ByteArray(0)
+        val commit = ByteArray(32).also { bb.get(it) }
+
+        val kp = SecureSession.generateKeyPair()
+        val nPhone = SecureSession.randomBytes(16)
+        val phoneName = sanitizeLabel(deviceLabel, 48)
+        val phoneInfo = sanitizeLabel("${Build.MANUFACTURER} · Android ${Build.VERSION.RELEASE}", 96)
+        st.hs = HsState(pcName, pcInfo, commit, phoneName, phoneInfo, kp, nPhone)
+
+        val nameB = phoneName.toByteArray(StandardCharsets.UTF_8)
+        val infoB = phoneInfo.toByteArray(StandardCharsets.UTF_8)
+        val out = ByteBuffer.allocate(2 + nameB.size + 2 + infoB.size + 32 + 16).order(ByteOrder.LITTLE_ENDIAN)
+        out.putShort(nameB.size.toShort()).put(nameB)
+        out.putShort(infoB.size.toShort()).put(infoB)
+        out.put(kp.pub).put(nPhone)
+        return Protocol.STATUS_OK to out.array()
     }
+
+    private fun handleHsReveal(st: ConnState, payload: ByteArray, peerIp: String): Pair<Byte, ByteArray> {
+        val hs = st.hs ?: return Protocol.STATUS_EACCES to ByteArray(0)
+        if (hs.key != null || payload.size != 48) return Protocol.STATUS_EINVAL to ByteArray(0)
+        val pkPc = payload.copyOfRange(0, 32)
+        val nPc = payload.copyOfRange(32, 48)
+        if (!SecureSession.ctEquals(SecureSession.commitment(pkPc, nPc), hs.commit)) {
+            return Protocol.STATUS_EACCES to ByteArray(0)
+        }
+        val shared = SecureSession.x25519(hs.kp, pkPc) ?: return Protocol.STATUS_EACCES to ByteArray(0)
+        val th = SecureSession.transcriptHash(
+            hs.pcName, hs.pcInfo, hs.commit, hs.phoneName, hs.phoneInfo, hs.kp.pub, hs.nPhone, pkPc, nPc
+        )
+        val key = SecureSession.sessionKey(shared, th)
+        val pending = HandshakeRegistry.tryCreate(
+            peerName = hs.pcName,
+            peerInfo = hs.pcInfo,
+            peerIp = peerIp,
+            localCode = SecureSession.oneTimeCode(key, SecureSession.ROLE_PHONE),
+            expectedPeerCode = SecureSession.oneTimeCode(key, SecureSession.ROLE_PC)
+        ) ?: return Protocol.STATUS_EACCES to ByteArray(0) // another request is already on screen
+        hs.key = key
+        hs.pending = pending
+        HandshakeRegistry.onNewRequest?.invoke(pending)
+        return Protocol.STATUS_OK to ByteArray(0)
+    }
+
+    private fun handleHsConfirm(st: ConnState, payload: ByteArray, peerIp: String): Pair<Byte, ByteArray> {
+        val hs = st.hs ?: return Protocol.STATUS_EACCES to ByteArray(0)
+        val key = hs.key ?: return Protocol.STATUS_EACCES to ByteArray(0)
+        val pending = hs.pending ?: return Protocol.STATUS_EACCES to ByteArray(0)
+        if (payload.size != 32 ||
+            !SecureSession.ctEquals(payload, SecureSession.confirmMac(key, SecureSession.ROLE_PC))
+        ) {
+            HandshakeRegistry.finish(pending)
+            return Protocol.STATUS_EACCES to ByteArray(0)
+        }
+        pending.markPcConfirmed()
+        val accepted = try {
+            pending.decision.get(HANDSHAKE_USER_TIMEOUT_S, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+            false
+        }
+        HandshakeRegistry.finish(pending)
+        hs.pending = null
+        if (!accepted) {
+            rejectCooldown[peerIp] = System.currentTimeMillis() + REJECT_COOLDOWN_MS
+            return Protocol.STATUS_EACCES to ByteArray(0)
+        }
+        val session = sessions.create(key, hs.pcName, hs.pcInfo, peerIp)
+        val sid = session.sessionId.toByteArray(StandardCharsets.UTF_8)
+        val out = ByteBuffer.allocate(2 + sid.size + 32).order(ByteOrder.LITTLE_ENDIAN)
+        out.putShort(sid.size.toShort()).put(sid)
+        out.put(SecureSession.confirmMac(key, SecureSession.ROLE_PHONE))
+        return Protocol.STATUS_OK to out.array()
+    }
+
+    private fun handleResumeInit(st: ConnState, payload: ByteArray): Pair<Byte, ByteArray> {
+        if (st.resumeSn != null) return Protocol.STATUS_EINVAL to ByteArray(0)
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val sid = readString(bb)
+        if (bb.remaining() != 16) return Protocol.STATUS_EINVAL to ByteArray(0)
+        val cn = ByteArray(16).also { bb.get(it) }
+        if (sessions.get(sid) == null) return Protocol.STATUS_EACCES to ByteArray(0)
+        val sn = SecureSession.randomBytes(16)
+        st.resumeSid = sid
+        st.resumeCn = cn
+        st.resumeSn = sn
+        return Protocol.STATUS_OK to sn
+    }
+
+    private fun handleResumeProof(st: ConnState, payload: ByteArray): Pair<Byte, ByteArray> {
+        val sid = st.resumeSid ?: return Protocol.STATUS_EACCES to ByteArray(0)
+        val cn = st.resumeCn!!
+        val sn = st.resumeSn!!
+        val session = sessions.get(sid) ?: return Protocol.STATUS_EACCES to ByteArray(0)
+        if (payload.size != 32 ||
+            !SecureSession.ctEquals(payload, SecureSession.resumeMac(session.key, "client", sid, cn, sn))
+        ) {
+            return Protocol.STATUS_EACCES to ByteArray(0)
+        }
+        st.session = session
+        return Protocol.STATUS_OK to SecureSession.resumeMac(session.key, "server", sid, cn, sn)
+    }
+
+    private fun sanitizeLabel(s: String, max: Int): String =
+        s.filter { !it.isISOControl() }.trim().take(max).ifEmpty { "Unknown" }
 
     private fun dispatch(
         op: Byte,
@@ -242,40 +453,6 @@ class PocketFsServer(
     ): Pair<Byte, ByteArray> {
         val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
         return when (op) {
-            Protocol.OP_PING -> {
-                val info = "PONG:$deviceLabel:${rootDir.absolutePath}".toByteArray(StandardCharsets.UTF_8)
-                Protocol.STATUS_OK to info
-            }
-
-            Protocol.OP_PAIR_INIT -> {
-                val el = edgeLink ?: return Protocol.STATUS_EINVAL to ByteArray(0)
-                val pcId = readString(bb)
-                val pcName = readString(bb)
-                if (bb.remaining() < 32) return Protocol.STATUS_EINVAL to ByteArray(0)
-                val pcPub = ByteArray(32)
-                bb.get(pcPub)
-                val pairStatus = el.handlePairInit(pcId, pcName, pcPub)
-
-                val idBytes = el.deviceId.toByteArray(StandardCharsets.UTF_8)
-                val nameBytes = el.deviceName.toByteArray(StandardCharsets.UTF_8)
-                val out = ByteBuffer.allocate(2 + idBytes.size + 2 + nameBytes.size + 32 + 1)
-                    .order(ByteOrder.LITTLE_ENDIAN)
-                out.putShort(idBytes.size.toShort())
-                out.put(idBytes)
-                out.putShort(nameBytes.size.toShort())
-                out.put(nameBytes)
-                out.put(el.pubKey)
-                out.put(pairStatus.toByte())
-                Protocol.STATUS_OK to out.array()
-            }
-
-            Protocol.OP_PAIR_STATUS -> {
-                val el = edgeLink ?: return Protocol.STATUS_EINVAL to ByteArray(0)
-                val pcId = readString(bb)
-                val st = el.getPairStatus(pcId)
-                Protocol.STATUS_OK to byteArrayOf(st.toByte())
-            }
-
             Protocol.OP_STAT -> {
                 val path = readString(bb)
                 val f = resolveExistingOrPending(path) ?: return Protocol.STATUS_EACCES to ByteArray(0)
@@ -436,6 +613,19 @@ class PocketFsServer(
                 Protocol.STATUS_OK to encodeStat(f)
             }
 
+            Protocol.OP_SET_MTIME -> {
+                val path = readString(bb)
+                val mtime = bb.long
+                if (mtime <= 0) return Protocol.STATUS_EINVAL to ByteArray(0)
+                val f = resolveExistingOrPending(path) ?: return Protocol.STATUS_EACCES to ByteArray(0)
+                if (!f.exists()) return Protocol.STATUS_ENOENT to ByteArray(0)
+                writeHandles[normalizeKey(path)]?.let { entry ->
+                    synchronized(entry) { entry.lastAccessMs = System.currentTimeMillis() }
+                }
+                f.setLastModified(mtime)
+                Protocol.STATUS_OK to encodeStat(f)
+            }
+
             Protocol.OP_FLUSH -> {
                 val path = readString(bb)
                 val key = normalizeKey(path)
@@ -459,10 +649,10 @@ class PocketFsServer(
 
                 val realFile = resolvePath(path) ?: return Protocol.STATUS_EACCES to ByteArray(0)
                 val pendingFile = pendingSibling(realFile)
+                // rename(2) atomically replaces an existing target, so the old file is never
+                // deleted before the new one is in place.
                 val finalFile = if (pendingFile.exists() && !pendingFile.isDirectory) {
-                    if (realFile.exists() && !realFile.isDirectory) {
-                        realFile.delete()
-                    }
+                    if (realFile.isDirectory) return Protocol.STATUS_EISDIR to ByteArray(0)
                     if (pendingFile.renameTo(realFile)) realFile else pendingFile
                 } else {
                     realFile
@@ -472,8 +662,9 @@ class PocketFsServer(
                     return Protocol.STATUS_ENOENT to ByteArray(0)
                 }
 
+                // The file keeps its own mtime (Windows sets the original time via SET_MTIME);
+                // only the gallery index entry is bumped so new media shows up on top.
                 val nowMs = System.currentTimeMillis()
-                finalFile.setLastModified(nowMs)
                 if (isMediaGalleryPath(key)) {
                     scanAndPinMediaStore(finalFile, nowMs)
                     onMediaCommittedListener?.invoke(finalFile.name)
@@ -484,7 +675,7 @@ class PocketFsServer(
             Protocol.OP_DELETE -> {
                 invalidateReadRaf()
                 val path = readString(bb)
-                closeWriteHandle(normalizeKey(path))
+                closeWriteHandle(normalizeKey(path), sync = false)
                 val f = resolveExistingOrPending(path) ?: return Protocol.STATUS_EACCES to ByteArray(0)
                 if (!f.exists()) return Protocol.STATUS_ENOENT to ByteArray(0)
                 if (f.isDirectory) {
@@ -608,11 +799,11 @@ class PocketFsServer(
         }
     }
 
-    private fun closeWriteHandle(key: String) {
+    private fun closeWriteHandle(key: String, sync: Boolean = true) {
         val entry = writeHandles.remove(key) ?: return
         synchronized(entry) {
             try {
-                if (entry.dirty) {
+                if (sync && entry.dirty) {
                     entry.raf.fd.sync()
                     entry.dirty = false
                 }

@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,8 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-type HmacSha256 = Hmac<Sha256>;
-
 pub const EDGELINK_UDP_PORT: u16 = 27204;
 pub const EDGELINK_DISCOVER_V2: &[u8] = b"EDGELINK_DISCOVER_V2";
 pub const DEFAULT_POCKETFS_PORT: u16 = 19600;
@@ -22,7 +19,11 @@ pub const DEFAULT_POCKETFS_PORT: u16 = 19600;
 pub struct PairedPeer {
     pub device_id: String,
     pub name: String,
+    /// Legacy fields from the old long-term pairing scheme; no longer used for auth.
+    /// Every connection now requires the dual one-time-code handshake.
+    #[serde(default)]
     pub pubkey_hex: String,
+    #[serde(default)]
     pub shared_key_hex: String,
     #[serde(default)]
     pub last_known_ips: Vec<String>,
@@ -59,7 +60,7 @@ impl EdgeLinkVault {
         if let Some(existing) = self.peers.iter_mut().find(|p| p.device_id == peer.device_id) {
             existing.name = peer.name;
             existing.pubkey_hex = peer.pubkey_hex;
-            existing.shared_key_hex = peer.shared_key_hex;
+            existing.shared_key_hex.clear();
             existing.auto_mount = peer.auto_mount;
             for ip in peer.last_known_ips {
                 if !existing.last_known_ips.contains(&ip) {
@@ -85,6 +86,13 @@ impl EdgeLinkVault {
         self.peers.retain(|p| p.device_id != device_id);
         self.peers.len() != before
     }
+}
+
+/// Name and description this PC shows on the phone's verification popup.
+pub fn local_pc_identity() -> (String, String) {
+    let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_string());
+    let info = format!("Windows · PocketFS v{}", env!("CARGO_PKG_VERSION"));
+    (name, info)
 }
 
 pub fn vault_path() -> PathBuf {
@@ -151,48 +159,6 @@ pub fn decode_hex_32(s: &str) -> Result<[u8; 32]> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
-}
-
-pub fn derive_shared_key(local_priv_hex: &str, peer_pub_hex: &str) -> Result<[u8; 32]> {
-    let priv_arr = decode_hex_32(local_priv_hex)?;
-    let pub_arr = decode_hex_32(peer_pub_hex)?;
-    let secret = StaticSecret::from(priv_arr);
-    let peer_pub = PublicKey::from(pub_arr);
-    let shared = secret.diffie_hellman(&peer_pub);
-
-    let mut hasher = Sha256::new();
-    hasher.update(shared.as_bytes());
-    hasher.update(b"edgelink-v2-session");
-    let digest = hasher.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&digest);
-    Ok(key)
-}
-
-pub fn compute_sas_code(shared_key: &[u8; 32], pub_a: &[u8; 32], pub_b: &[u8; 32]) -> String {
-    let (first, second) = if pub_a <= pub_b {
-        (pub_a, pub_b)
-    } else {
-        (pub_b, pub_a)
-    };
-    let mut hasher = Sha256::new();
-    hasher.update(shared_key);
-    hasher.update(first);
-    hasher.update(second);
-    let digest = hasher.finalize();
-    let val = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
-    format!("{:03}-{:03}", val / 1000, val % 1000)
-}
-
-pub fn compute_auth_tag(shared_key: &[u8; 32], nonce: &[u8; 12], pc_id: &str) -> [u8; 32] {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(shared_key).expect("HMAC key length valid");
-    mac.update(nonce);
-    mac.update(pc_id.as_bytes());
-    mac.update(b"edgelink-v2-auth");
-    let result = mac.finalize().into_bytes();
-    let mut tag = [0u8; 32];
-    tag.copy_from_slice(&result);
-    tag
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -536,35 +502,6 @@ pub fn discover_edgelink_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_ecdh_and_sas_symmetry() {
-        let sec_a = StaticSecret::random_from_rng(OsRng);
-        let pub_a = PublicKey::from(&sec_a);
-        let sec_b = StaticSecret::random_from_rng(OsRng);
-        let pub_b = PublicKey::from(&sec_b);
-
-        let key_ab = derive_shared_key(&hex::encode(sec_a.to_bytes()), &hex::encode(pub_b.to_bytes())).unwrap();
-        let key_ba = derive_shared_key(&hex::encode(sec_b.to_bytes()), &hex::encode(pub_a.to_bytes())).unwrap();
-        assert_eq!(key_ab, key_ba);
-
-        let sas_ab = compute_sas_code(&key_ab, &pub_a.to_bytes(), &pub_b.to_bytes());
-        let sas_ba = compute_sas_code(&key_ba, &pub_b.to_bytes(), &pub_a.to_bytes());
-        assert_eq!(sas_ab, sas_ba);
-        assert_eq!(sas_ab.len(), 7);
-        assert_eq!(&sas_ab[3..4], "-");
-    }
-
-    #[test]
-    fn test_auth_tag_deterministic() {
-        let key = [0x42u8; 32];
-        let nonce = [0x11u8; 12];
-        let tag1 = compute_auth_tag(&key, &nonce, "pc_test123");
-        let tag2 = compute_auth_tag(&key, &nonce, "pc_test123");
-        let tag3 = compute_auth_tag(&key, &nonce, "pc_other");
-        assert_eq!(tag1, tag2);
-        assert_ne!(tag1, tag3);
-    }
 
     #[test]
     fn test_virtual_adapter_filter() {

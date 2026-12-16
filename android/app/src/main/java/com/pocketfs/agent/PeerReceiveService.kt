@@ -68,6 +68,7 @@ object PendingOfferRegistry {
 class PeerReceiveService : Service() {
     private val running = AtomicBoolean(false)
     private val pool = Executors.newCachedThreadPool()
+    private val ipsWithOpenOffer = ConcurrentHashMap.newKeySet<String>()
     private var tcpSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
 
@@ -78,7 +79,7 @@ class PeerReceiveService : Service() {
             .setContentText("等待接收文件 (支持预览、指纹确认与黑名单拦截)")
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .build()
-        startForeground(102, notification)
+        startForeground(Popups.NOTIF_RECEIVE_SERVICE, notification)
 
         if (running.compareAndSet(false, true)) {
             pool.execute { runUdpDiscoveryResponder() }
@@ -153,6 +154,7 @@ class PeerReceiveService : Service() {
                 val previewBytes = ByteArray(previewLen)
                 if (previewLen > 0) inp.readFully(previewBytes)
 
+                val senderIp = s.inetAddress.hostAddress ?: ""
                 val senderId = meta.optString("senderId", "unknown")
                 val senderName = meta.optString("senderName", "Unknown Device")
                 val fileName = File(meta.optString("fileName", "received.bin")).name
@@ -162,8 +164,21 @@ class PeerReceiveService : Service() {
                 val previewType = meta.optString("previewType", "none")
 
                 // 1. Check Blacklist immediately — zero popup, zero bytes written!
-                if (BlacklistStore.isBlocked(this, senderId)) {
+                if (BlacklistStore.isBlocked(this, senderId, senderIp)) {
                     writeDecision(out, "BLOCKED")
+                    return
+                }
+
+                // 2. Reject malformed or abusive offers before bothering the user.
+                val dlDirCheck = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val freeBytes = dlDirCheck.usableSpace - 64L * 1024 * 1024
+                if (!SHA256_HEX.matches(sha256) || fileSize < 0 || fileSize > freeBytes) {
+                    writeDecision(out, "REJECT")
+                    return
+                }
+                // One open offer per sender IP: stops a LAN host from flooding popups.
+                if (!ipsWithOpenOffer.add(senderIp)) {
+                    writeDecision(out, "REJECT")
                     return
                 }
 
@@ -174,7 +189,7 @@ class PeerReceiveService : Service() {
                     offerId = offerId,
                     senderId = senderId,
                     senderName = senderName,
-                    senderIp = s.inetAddress.hostAddress ?: "",
+                    senderIp = senderIp,
                     fileName = fileName,
                     fileSize = fileSize,
                     mimeType = mimeType,
@@ -186,16 +201,20 @@ class PeerReceiveService : Service() {
                 PendingOfferRegistry.register(offer)
 
                 val confirmIntent = Intent(this, ReceiveConfirmActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                    addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
                     putExtra(ReceiveConfirmActivity.EXTRA_OFFER_ID, offerId)
                 }
-                startActivity(confirmIntent)
+                val notifId = Popups.NOTIF_OFFER_BASE + (offerId % 100).toInt()
+                Popups.show(this, confirmIntent, notifId, "$senderName 想发送文件", "$fileName · 点击预览并确认")
 
                 val decision = try {
                     future.get(120, TimeUnit.SECONDS)
                 } catch (_: Exception) {
                     PendingOfferRegistry.complete(offerId, OfferDecision.REJECT)
                     OfferDecision.REJECT
+                } finally {
+                    ipsWithOpenOffer.remove(senderIp)
+                    Popups.cancel(this, notifId)
                 }
 
                 when (decision) {
@@ -204,7 +223,7 @@ class PeerReceiveService : Service() {
                         return
                     }
                     OfferDecision.BLOCK -> {
-                        BlacklistStore.blockPeer(this, senderId, senderName)
+                        BlacklistStore.blockPeer(this, senderId, senderName, senderIp)
                         writeDecision(out, "BLOCKED")
                         return
                     }
@@ -234,14 +253,15 @@ class PeerReceiveService : Service() {
                     }
                 }
                 val actualHash = md.digest().joinToString("") { "%02x".format(it) }
-                if (remaining == 0L && (sha256.isEmpty() || sha256 == actualHash)) {
+                if (remaining == 0L && sha256.equals(actualHash, ignoreCase = true)) {
                     writeDecision(out, "OK")
                 } else {
                     outFile.delete()
                     writeDecision(out, "HASH_MISMATCH")
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("PocketFS", "incoming offer aborted", e)
         }
     }
 
@@ -280,5 +300,6 @@ class PeerReceiveService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "pocketfs_receive"
+        private val SHA256_HEX = Regex("^[0-9a-fA-F]{64}$")
     }
 }

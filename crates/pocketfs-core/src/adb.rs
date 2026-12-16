@@ -1,4 +1,5 @@
-use crate::client::PocketFsClient;
+use crate::client::{AuthCreds, PocketFsClient};
+use rand::RngCore;
 use anyhow::{bail, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(windows)]
@@ -24,12 +25,32 @@ pub struct AdbDevice {
     pub display_name: String,
 }
 
+/// Default remote port for the headless ADB agent. Kept apart from the app's own
+/// network service (19600) so both can run at once without a bind conflict.
+pub const ADB_AGENT_BASE_PORT: u16 = 19700;
+
 pub fn find_adb() -> PathBuf {
-    let sdk_adb = PathBuf::from(r"E:\Android\Sdk\platform-tools\adb.exe");
-    if sdk_adb.exists() {
-        return sdk_adb;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["ANDROID_SDK_ROOT", "ANDROID_HOME"] {
+        if let Some(v) = std::env::var_os(var) {
+            roots.push(PathBuf::from(v));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("Android").join("Sdk"));
+    }
+    for root in roots {
+        let candidate = root.join("platform-tools").join("adb.exe");
+        if candidate.exists() {
+            return candidate;
+        }
     }
     PathBuf::from("adb")
+}
+
+/// POSIX single-quote escaping for arguments passed through `adb shell`.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 pub fn list_devices(adb: &Path) -> Result<Vec<AdbDevice>> {
@@ -93,6 +114,8 @@ fn pick_free_local_port() -> Result<u16> {
 pub struct DeviceAgentGuard {
     pub device: AdbDevice,
     pub local_port: u16,
+    /// Per-launch session secret handed to the agent over the trusted adb channel.
+    pub creds: AuthCreds,
     adb: PathBuf,
     _child: Option<Child>,
 }
@@ -177,9 +200,19 @@ pub fn deploy_and_start_agent(
         );
     }
 
+    // A fresh random key per launch: other apps on the phone can reach 127.0.0.1 too,
+    // so the loopback port must not be trusted on its own.
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    let creds = AuthCreds {
+        session_id: "adb".to_string(),
+        key,
+    };
     let cmd_str = format!(
-        "CLASSPATH={remote_apk} app_process / com.pocketfs.agent.AgentMain --port {remote_port} --root {remote_root} --bind 127.0.0.1 --label {}",
-        device.model
+        "CLASSPATH={remote_apk} app_process / com.pocketfs.agent.AgentMain --port {remote_port} --root {} --bind 127.0.0.1 --label {} --token {}",
+        shell_quote(remote_root),
+        shell_quote(&device.model),
+        hex::encode(key)
     );
     let child = cmd_no_window(adb)
         .args(["-s", &device.serial, "shell", &cmd_str])
@@ -191,6 +224,7 @@ pub fn deploy_and_start_agent(
     let guard = DeviceAgentGuard {
         device: device.clone(),
         local_port,
+        creds,
         adb: adb.to_path_buf(),
         _child: Some(child),
     };
@@ -214,4 +248,15 @@ pub fn deploy_and_start_agent(
     }
 
     Ok(guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_quote;
+
+    #[test]
+    fn quotes_spaces_and_metachars() {
+        assert_eq!(shell_quote("Pixel 7 Pro"), "'Pixel 7 Pro'");
+        assert_eq!(shell_quote("a'b;rm -rf"), "'a'\\''b;rm -rf'");
+    }
 }

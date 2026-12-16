@@ -1,4 +1,5 @@
 use std::io::{self, Read, Write};
+use crate::secure::CipherState;
 use thiserror::Error;
 
 pub const MAGIC: [u8; 4] = *b"PKFS";
@@ -24,7 +25,16 @@ pub enum Op {
     PairStatus = 0x0F,
     CommitClose = 0x10,
     Flush = 0x11,
+    SetMtime = 0x12,
+    HsHello = 0x20,
+    HsReveal = 0x21,
+    HsConfirm = 0x22,
+    ResumeInit = 0x23,
+    ResumeProof = 0x24,
 }
+
+/// Largest encrypted record: 13-byte header + payload + 16-byte GCM tag.
+pub const MAX_RECORD_LEN: usize = 13 + MAX_PAYLOAD_LEN + 16;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +165,53 @@ pub fn write_frame<W: Write>(
     Ok(())
 }
 
+fn build_plain_frame(op: u8, req_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(13 + payload.len());
+    buf.extend_from_slice(&MAGIC);
+    buf.push(op);
+    buf.extend_from_slice(&req_id.to_le_bytes());
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+/// Encrypted request: [u32 LE record_len][AES-GCM(header || payload)].
+pub fn write_frame_secure<W: Write>(
+    w: &mut W,
+    cs: &mut CipherState,
+    op: Op,
+    req_id: u32,
+    payload: &[u8],
+) -> Result<(), FsError> {
+    if payload.len() > MAX_PAYLOAD_LEN {
+        return Err(FsError::InvalidArgument);
+    }
+    let ct = cs.seal(&build_plain_frame(op as u8, req_id, payload));
+    w.write_all(&(ct.len() as u32).to_le_bytes())?;
+    w.write_all(&ct)?;
+    w.flush()?;
+    Ok(())
+}
+
+pub fn read_frame_secure<R: Read>(
+    r: &mut R,
+    cs: &mut CipherState,
+) -> Result<(Status, u32, Vec<u8>), FsError> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if !(13 + 16..=MAX_RECORD_LEN).contains(&len) {
+        return Err(FsError::Protocol("Bad encrypted record length".into()));
+    }
+    let mut ct = vec![0u8; len];
+    r.read_exact(&mut ct)?;
+    let plain = cs
+        .open(&ct)
+        .ok_or_else(|| FsError::Protocol("Decryption failed (tampered or out-of-order)".into()))?;
+    let mut cur = io::Cursor::new(plain);
+    read_frame(&mut cur)
+}
+
 pub fn read_frame<R: Read>(r: &mut R) -> Result<(Status, u32, Vec<u8>), FsError> {
     let mut header = [0u8; 13];
     r.read_exact(&mut header)?;
@@ -182,6 +239,29 @@ pub fn push_str(buf: &mut Vec<u8>, s: &str) -> Result<(), FsError> {
     buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
     buf.extend_from_slice(bytes);
     Ok(())
+}
+
+/// Reads a u16-length-prefixed UTF-8 string at `*off`.
+pub fn take_str(data: &[u8], off: &mut usize) -> Result<String, FsError> {
+    let len_bytes = take_bytes(data, off, 2)?;
+    let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
+    let bytes = take_bytes(data, off, len)?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| FsError::Protocol("Invalid UTF-8".into()))
+}
+
+pub fn take_bytes<'a>(data: &'a [u8], off: &mut usize, n: usize) -> Result<&'a [u8], FsError> {
+    if *off + n > data.len() {
+        return Err(FsError::Protocol("Truncated payload".into()));
+    }
+    let s = &data[*off..*off + n];
+    *off += n;
+    Ok(s)
+}
+
+pub fn take_array<const N: usize>(data: &[u8], off: &mut usize) -> Result<[u8; N], FsError> {
+    let mut out = [0u8; N];
+    out.copy_from_slice(take_bytes(data, off, N)?);
+    Ok(out)
 }
 
 pub fn decode_stat(data: &[u8]) -> Result<StatInfo, FsError> {
@@ -266,6 +346,9 @@ pub fn decode_query(data: &[u8]) -> Result<Vec<QueryEntry>, FsError> {
             .map_err(|_| FsError::Protocol("Invalid UTF-8 rel_path".into()))?;
         off += rel_len;
 
+        if off + 2 > data.len() {
+            return Err(FsError::Protocol("Truncated query name len".into()));
+        }
         let name_len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
         off += 2;
         if off + name_len + 18 > data.len() {
@@ -291,4 +374,58 @@ pub fn decode_query(data: &[u8]) -> Result<Vec<QueryEntry>, FsError> {
         });
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_frame_roundtrip() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, Op::Stat, 42, b"abc").unwrap();
+        // Responses reuse the op byte as status; a request echoed back decodes as status 0x02.
+        let (st, id, payload) = read_frame(&mut io::Cursor::new(buf)).unwrap();
+        assert_eq!(st, Status::Eacces);
+        assert_eq!(id, 42);
+        assert_eq!(payload, b"abc");
+    }
+
+    #[test]
+    fn secure_frame_roundtrip_and_tamper() {
+        let mut tx = CipherState::new(&[1u8; 32]);
+        let mut rx = CipherState::new(&[1u8; 32]);
+        let mut buf = Vec::new();
+        write_frame_secure(&mut buf, &mut tx, Op::Ping, 7, b"xyz").unwrap();
+        let (_, id, payload) = read_frame_secure(&mut io::Cursor::new(buf.clone()), &mut rx).unwrap();
+        assert_eq!(id, 7);
+        assert_eq!(payload, b"xyz");
+        let mut rx2 = CipherState::new(&[1u8; 32]);
+        let last = buf.len() - 1;
+        buf[last] ^= 0x55;
+        assert!(read_frame_secure(&mut io::Cursor::new(buf), &mut rx2).is_err());
+    }
+
+    #[test]
+    fn decode_list_rejects_truncation() {
+        let mut data = 1u32.to_le_bytes().to_vec();
+        data.extend_from_slice(&5u16.to_le_bytes());
+        data.extend_from_slice(b"ab");
+        assert!(decode_list(&data).is_err());
+    }
+
+    #[test]
+    fn decode_query_rejects_missing_name_len() {
+        let mut data = 1u32.to_le_bytes().to_vec();
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.push(b'a');
+        assert!(decode_query(&data).is_err());
+    }
+
+    #[test]
+    fn take_str_bounds() {
+        let data = [3u8, 0, b'a'];
+        let mut off = 0;
+        assert!(take_str(&data, &mut off).is_err());
+    }
 }

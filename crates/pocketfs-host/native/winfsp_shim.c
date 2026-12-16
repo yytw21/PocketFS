@@ -25,7 +25,7 @@ typedef struct {
     NTSTATUS (*write)(void* user_data, void* file_ctx, const void* buffer, UINT64 offset, ULONG length, BOOLEAN write_to_eof, BOOLEAN constrained_io, ULONG* bytes_written, PocketFsFileInfo* out_info);
     NTSTATUS (*flush)(void* user_data, void* file_ctx, PocketFsFileInfo* out_info);
     NTSTATUS (*get_file_info)(void* user_data, void* file_ctx, PocketFsFileInfo* out_info);
-    NTSTATUS (*set_basic_info)(void* user_data, void* file_ctx, PocketFsFileInfo* out_info);
+    NTSTATUS (*set_basic_info)(void* user_data, void* file_ctx, UINT64 last_write_time, PocketFsFileInfo* out_info);
     NTSTATUS (*set_file_size)(void* user_data, void* file_ctx, UINT64 new_size, BOOLEAN set_alloc_size, PocketFsFileInfo* out_info);
     NTSTATUS (*can_delete)(void* user_data, void* file_ctx, const WCHAR* file_name);
     NTSTATUS (*rename)(void* user_data, void* file_ctx, const WCHAR* file_name, const WCHAR* new_file_name, BOOLEAN replace_if_exists);
@@ -234,7 +234,8 @@ static NTSTATUS SetBasicInfo(
     ShimFileCtx* c = (ShimFileCtx*)FileContext;
     PocketFsFileInfo info;
     memset(&info, 0, sizeof(info));
-    NTSTATUS st = m->cb.set_basic_info(m->user_data, c->rust_ctx, &info);
+    /* 0 means "do not change" in WinFsp; only LastWriteTime maps onto Android's mtime. */
+    NTSTATUS st = m->cb.set_basic_info(m->user_data, c->rust_ctx, LastWriteTime, &info);
     if (NT_SUCCESS(st)) copy_file_info(&info, FileInfo);
     return st;
 }

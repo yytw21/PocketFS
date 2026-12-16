@@ -20,6 +20,12 @@ object Protocol {
     const val OP_PAIR_STATUS: Byte = 0x0F
     const val OP_COMMIT_CLOSE: Byte = 0x10
     const val OP_FLUSH: Byte = 0x11
+    const val OP_SET_MTIME: Byte = 0x12
+    const val OP_HS_HELLO: Byte = 0x20
+    const val OP_HS_REVEAL: Byte = 0x21
+    const val OP_HS_CONFIRM: Byte = 0x22
+    const val OP_RESUME_INIT: Byte = 0x23
+    const val OP_RESUME_PROOF: Byte = 0x24
 
     const val STATUS_OK: Byte = 0x00
     const val STATUS_ENOENT: Byte = 0x01
@@ -32,4 +38,10 @@ object Protocol {
     const val STATUS_EINVAL: Byte = 0x08
 
     const val MAX_PAYLOAD_LEN = 16 * 1024 * 1024
+
+    /** Frames accepted before a connection has authenticated (handshake messages only). */
+    const val MAX_PREAUTH_PAYLOAD_LEN = 4096
+
+    /** 13-byte header + payload + 16-byte GCM tag. */
+    const val MAX_RECORD_LEN = 13 + MAX_PAYLOAD_LEN + 16
 }

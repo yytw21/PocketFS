@@ -108,6 +108,7 @@ pub struct PocketFsCallbacks {
     pub set_basic_info: unsafe extern "C" fn(
         user_data: *mut c_void,
         file_ctx: *mut c_void,
+        last_write_time: u64,
         out_info: *mut PocketFsFileInfo,
     ) -> NTSTATUS,
     pub set_file_size: unsafe extern "C" fn(
@@ -234,6 +235,8 @@ pub struct PocketFsRouter {
     devices: Vec<DeviceMount>,
     flatten_single: bool,
     virtual_map: Mutex<HashMap<(usize, String), String>>,
+    /// Failures from callbacks that cannot return an error to Windows (cleanup).
+    recent_errors: Mutex<Vec<String>>,
 }
 
 impl PocketFsRouter {
@@ -242,7 +245,32 @@ impl PocketFsRouter {
             devices,
             flatten_single,
             virtual_map: Mutex::new(HashMap::new()),
+            recent_errors: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn report_error(&self, msg: String) {
+        let mut errs = self.recent_errors.lock();
+        if errs.len() >= 20 {
+            errs.remove(0);
+        }
+        errs.push(msg);
+    }
+
+    /// Drains errors for display in the GUI.
+    pub fn take_errors(&self) -> Vec<String> {
+        std::mem::take(&mut *self.recent_errors.lock())
+    }
+
+    pub fn set_mtime(&self, win_path: &str, mtime_ms: u64) -> Result<StatInfo, FsError> {
+        let Some((dev_idx, dev, sub)) = self.resolve_idx(win_path)? else {
+            return Err(FsError::PermissionDenied);
+        };
+        if sub.is_empty() || Self::is_virtual_dir(&sub) {
+            return Err(FsError::PermissionDenied);
+        }
+        let real_sub = self.resolve_real_sub(dev_idx, &sub);
+        dev.fs.set_mtime(&real_sub, mtime_ms)
     }
 
     fn resolve_idx<'a>(&'a self, win_path: &str) -> Result<Option<(usize, &'a DeviceMount, String)>, FsError> {
@@ -512,7 +540,6 @@ impl PocketFsRouter {
 struct HandleCtx {
     path: String,
     is_dir: bool,
-    delete_on_close: AtomicBool,
     was_written: AtomicBool,
 }
 
@@ -573,7 +600,6 @@ unsafe extern "C" fn cb_open(
             let ctx = Box::new(HandleCtx {
                 path,
                 is_dir: stat.is_dir,
-                delete_on_close: AtomicBool::new(false),
                 was_written: AtomicBool::new(false),
             });
             *out_ctx = Box::into_raw(ctx) as *mut c_void;
@@ -601,7 +627,6 @@ unsafe extern "C" fn cb_create(
             let ctx = Box::new(HandleCtx {
                 path,
                 is_dir: stat.is_dir,
-                delete_on_close: AtomicBool::new(false),
                 was_written: AtomicBool::new(false),
             });
             *out_ctx = Box::into_raw(ctx) as *mut c_void;
@@ -638,10 +663,21 @@ unsafe extern "C" fn cb_cleanup(
 ) {
     let router = &*(user_data as *const PocketFsRouter);
     let ctx = &*(file_ctx as *const HandleCtx);
-    if ctx.delete_on_close.load(Ordering::Relaxed) || (flags & FSP_CLEANUP_DELETE) != 0 {
-        let _ = router.delete(&ctx.path);
+    // Cleanup cannot report failure to Windows, so failures are retried once and logged
+    // loudly instead of being silently dropped.
+    if (flags & FSP_CLEANUP_DELETE) != 0 {
+        if let Err(e) = router.delete(&ctx.path) {
+            tracing::error!("delete of {} failed on phone: {e}", ctx.path);
+            router.report_error(format!("删除失败: {} ({e})", ctx.path));
+        }
     } else if !ctx.is_dir && ctx.was_written.swap(false, Ordering::SeqCst) {
-        let _ = router.commit_close(&ctx.path);
+        let res = router
+            .commit_close(&ctx.path)
+            .or_else(|_| router.commit_close(&ctx.path));
+        if let Err(e) = res {
+            tracing::error!("commit of {} failed on phone: {e}", ctx.path);
+            router.report_error(format!("保存失败: {} ({e})", ctx.path));
+        }
     }
 }
 
@@ -764,11 +800,26 @@ unsafe extern "C" fn cb_get_file_info(
     }
 }
 
+/// Applies the Windows LastWriteTime to the phone file, so copies keep their original
+/// "modified" date instead of becoming the copy time.
 unsafe extern "C" fn cb_set_basic_info(
     user_data: *mut c_void,
     file_ctx: *mut c_void,
+    last_write_time: u64,
     out_info: *mut PocketFsFileInfo,
 ) -> NTSTATUS {
+    let router = &*(user_data as *const PocketFsRouter);
+    let ctx = &*(file_ctx as *const HandleCtx);
+    if last_write_time > UNIX_EPOCH_IN_FILETIME && last_write_time != u64::MAX {
+        let ms = (last_write_time - UNIX_EPOCH_IN_FILETIME) / 10_000;
+        match router.set_mtime(&ctx.path, ms) {
+            Ok(st) => {
+                *out_info = fill_file_info(&ctx.path, &st);
+                return STATUS_SUCCESS;
+            }
+            Err(e) => tracing::warn!("set mtime failed for {}: {e}", ctx.path),
+        }
+    }
     cb_get_file_info(user_data, file_ctx, out_info)
 }
 

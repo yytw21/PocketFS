@@ -8,7 +8,9 @@ import org.json.JSONObject
 data class BlockedPeer(
     val peerId: String,
     val peerName: String,
-    val blockedAtMs: Long
+    val blockedAtMs: Long,
+    /** The sender ID is self-reported and trivially changed, so the source IP is blocked too. */
+    val ip: String = ""
 )
 
 object BlacklistStore {
@@ -21,14 +23,14 @@ object BlacklistStore {
     }
 
     @Synchronized
-    fun isBlocked(context: Context, peerId: String): Boolean {
-        return listBlocked(context).any { it.peerId == peerId }
+    fun isBlocked(context: Context, peerId: String, ip: String): Boolean {
+        return listBlocked(context).any { it.peerId == peerId || (ip.isNotEmpty() && it.ip == ip) }
     }
 
     @Synchronized
-    fun blockPeer(context: Context, peerId: String, peerName: String) {
+    fun blockPeer(context: Context, peerId: String, peerName: String, ip: String) {
         val current = listBlocked(context).filterNot { it.peerId == peerId }.toMutableList()
-        current.add(BlockedPeer(peerId, peerName, System.currentTimeMillis()))
+        current.add(BlockedPeer(peerId, peerName, System.currentTimeMillis(), ip))
         save(context, current)
     }
 
@@ -49,7 +51,8 @@ object BlacklistStore {
                 BlockedPeer(
                     peerId = o.getString("id"),
                     peerName = o.optString("name", "Unknown"),
-                    blockedAtMs = o.optLong("ts", 0L)
+                    blockedAtMs = o.optLong("ts", 0L),
+                    ip = o.optString("ip", "")
                 )
             }
         } catch (_: Exception) {
@@ -65,6 +68,7 @@ object BlacklistStore {
                     .put("id", p.peerId)
                     .put("name", p.peerName)
                     .put("ts", p.blockedAtMs)
+                    .put("ip", p.ip)
             )
         }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

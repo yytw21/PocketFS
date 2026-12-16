@@ -46,25 +46,24 @@ class PocketFsService : Service() {
         )
 
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("PocketFS 2.0 无线挂载服务运行中")
-            .setContentText("EdgeLink v2 免 ADB 发现 (:27204) · 文件服务 (:19600)")
+            .setContentTitle("PocketFS 无线挂载服务运行中")
+            .setContentText("电脑连接需双端输入一次性验证码确认 · 端口 :19600")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(pi)
             .build()
-        startForeground(101, notification)
-
-        acquireLocks()
+        startForeground(Popups.NOTIF_FS_SERVICE, notification)
 
         val edgeLink = EdgeLinkHolder.get(this)
-        edgeLink.onPairRequestListener = { req ->
-            val bcast = Intent(ACTION_PAIR_REQUEST).apply {
-                setPackage(packageName)
-                putExtra("pc_id", req.pcId)
-                putExtra("pc_name", req.pcName)
-                putExtra("sas_code", req.sasCode)
-            }
-            sendBroadcast(bcast)
-            showPairNotification(req)
+        HandshakeRegistry.onNewRequest = { req ->
+            val intent = Intent(this, PairVerifyActivity::class.java)
+                .putExtra(PairVerifyActivity.EXTRA_ID, req.id)
+            Popups.show(
+                this,
+                intent,
+                Popups.NOTIF_PAIR_REQUEST,
+                "电脑「${req.peerName}」请求连接",
+                "来自 ${req.peerIp}，点击查看并输入双端验证码"
+            )
         }
         edgeLink.startDiscovery(19600)
 
@@ -76,7 +75,7 @@ class PocketFsService : Service() {
                 rootDir = root,
                 deviceLabel = Build.MODEL,
                 context = applicationContext,
-                edgeLink = edgeLink
+                sessions = edgeLink.sessions
             ).also { srv ->
                 srv.onMediaCommittedListener = { fileName ->
                     mainHandler.post {
@@ -86,6 +85,10 @@ class PocketFsService : Service() {
                             Toast.LENGTH_SHORT
                         ).show()
                     }
+                }
+                // Hold wake/Wi-Fi locks only while a PC is actually connected.
+                srv.onActiveConnectionsChanged = { count ->
+                    mainHandler.post { if (count > 0) acquireLocks() else releaseLocks() }
                 }
                 srv.start()
             }
@@ -135,35 +138,12 @@ class PocketFsService : Service() {
         wifiLock = null
     }
 
-    private fun showPairNotification(req: PendingPairRequest) {
-        try {
-            val nm = getSystemService(NotificationManager::class.java)
-            val intent = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                putExtra("pair_pc_id", req.pcId)
-            }
-            val pi = PendingIntent.getActivity(
-                this,
-                req.pcId.hashCode(),
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val notif = Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("电脑请求挂载: ${req.pcName}")
-                .setContentText("6 位安全校验码: ${req.sasCode}（点击确认允许挂载）")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentIntent(pi)
-                .setAutoCancel(true)
-                .build()
-            nm.notify(102, notif)
-        } catch (_: Exception) {
-        }
-    }
-
     override fun onDestroy() {
         server?.stop()
         server = null
         EdgeLinkHolder.get(this).stopDiscovery()
+        EdgeLinkHolder.get(this).sessions.revokeAll()
+        HandshakeRegistry.onNewRequest = null
         releaseLocks()
         super.onDestroy()
     }
@@ -184,6 +164,5 @@ class PocketFsService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "pocketfs_agent"
-        const val ACTION_PAIR_REQUEST = "com.pocketfs.agent.PAIR_REQUEST"
     }
 }

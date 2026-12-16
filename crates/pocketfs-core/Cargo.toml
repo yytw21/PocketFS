@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1.0"
 hex = "0.4"
+hkdf = "0.12"
 hmac = "0.12"
 if-addrs = "0.13"
 lru = "0.12"

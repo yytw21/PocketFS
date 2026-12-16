@@ -4,14 +4,16 @@ mod winfsp_fs;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use gui::GuiState;
-use pocketfs_core::adb::{deploy_and_start_agent, find_adb, list_devices, AdbDevice, DeviceAgentGuard};
+use pocketfs_core::adb::{
+    deploy_and_start_agent, find_adb, list_devices, AdbDevice, DeviceAgentGuard, ADB_AGENT_BASE_PORT,
+};
 use pocketfs_core::cache::CacheConfig;
 use pocketfs_core::edgelink::{
-    compute_sas_code, decode_hex_32, derive_shared_key, discover_edgelink_v2,
-    load_or_create_vault, sanitize_device_name, save_vault, PairedPeer,
+    discover_edgelink_v2, load_or_create_vault, local_pc_identity, sanitize_device_name, save_vault,
+    PairedPeer,
 };
-use pocketfs_core::lan::make_peer_device;
-use pocketfs_core::{AuthCreds, CachedRemoteFs, PocketFsClient};
+use pocketfs_core::{begin_handshake, AuthCreds, CachedRemoteFs, CodeCheck, PeerInfo, PocketFsClient};
+use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,22 +32,16 @@ struct Cli {
 enum Commands {
     /// List EdgeLink v2 LAN/Hotspot peers (no ADB) and ADB devices
     Devices,
-    /// Pair with an EdgeLink v2 phone using 6-digit SAS code and save to %APPDATA%\EdgeLink\peers.json
-    Pair {
-        /// Optional direct IP:port (e.g. 192.168.137.247:19600)
-        #[arg(long)]
-        peer: Option<SocketAddr>,
-    },
     /// Mount connected Android device(s) as a local Windows virtual drive (e.g. Z:\<DeviceName>\)
     Mount {
         #[arg(short, long, default_value = "Z:")]
         drive: String,
         #[arg(short, long)]
         serial: Option<String>,
-        /// Direct LAN peer IP:port (no ADB required, e.g. 192.168.137.247:19600)
+        /// Direct LAN peer IP:port (no ADB required, e.g. 192.168.1.20:19600)
         #[arg(long)]
         peer: Option<SocketAddr>,
-        /// Prefer ADB-free EdgeLink v2 discovery (falls back to ADB if none paired)
+        /// Prefer ADB-free EdgeLink v2 discovery (falls back to ADB if no phone is found)
         #[arg(long)]
         direct: bool,
         #[arg(long, default_value = "/sdcard")]
@@ -90,18 +86,52 @@ enum Commands {
 }
 
 fn default_apk_path() -> PathBuf {
-    let candidates = [
-        PathBuf::from(r"android\app\build\outputs\apk\debug\app-debug.apk"),
-        PathBuf::from(
-            r"android\app\build\outputs\apk\debug\app-debug.apk",
-        ),
-    ];
-    for c in candidates {
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        candidates.push(dir.join("pocketfs-agent.apk"));
+    }
+    candidates.push(PathBuf::from(r"android\app\build\outputs\apk\debug\app-debug.apk"));
+    for c in &candidates {
         if c.exists() {
-            return c;
+            return c.clone();
         }
     }
-    PathBuf::from(r"android\app\build\outputs\apk\debug\app-debug.apk")
+    candidates.pop().unwrap()
+}
+
+/// Interactive dual one-time-code handshake in the terminal.
+fn cli_handshake(addr: SocketAddr) -> Result<(AuthCreds, PeerInfo)> {
+    let (pc_name, pc_info) = local_pc_identity();
+    println!("正在向 {addr} 发起连接请求...");
+    let mut hs = begin_handshake(addr, &pc_name, &pc_info)
+        .context("手机拒绝了连接请求（可能已有其他请求在等待确认，或 30 秒内刚被拒绝）")?;
+    println!();
+    println!("手机「{}」({}) 已弹出验证窗口", hs.peer.name, hs.peer.info);
+    println!("  ① 请在手机上输入本机验证码:  {}", hs.local_code);
+    let stdin = std::io::stdin();
+    loop {
+        print!("  ② 请输入手机屏幕上显示的 6 位验证码（直接回车 = 拒绝）: ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line)?;
+        if line.trim().is_empty() {
+            hs.reject();
+            bail!("已拒绝连接");
+        }
+        match hs.check_code(&line) {
+            CodeCheck::Correct => break,
+            CodeCheck::Wrong { attempts_left } => println!("  验证码不正确，还可尝试 {attempts_left} 次"),
+            CodeCheck::Exhausted => {
+                hs.reject();
+                bail!("验证码错误次数过多，已取消连接");
+            }
+        }
+    }
+    println!("电脑端已确认，等待手机端输入验证码并确认...");
+    let peer = hs.peer.clone();
+    let creds = hs.confirm().context("手机端拒绝或超时未确认")?;
+    println!("双端验证通过，已建立加密连接。");
+    Ok((creds, peer))
 }
 
 pub fn make_reconnect_hook(device_id: String) -> pocketfs_core::client::ReconnectHook {
@@ -133,86 +163,61 @@ fn connect_devices(
     let mut mounts = Vec::new();
     let mut vault = load_or_create_vault()?;
 
-    if let Some(addr) = peer {
-        let ip_str = addr.ip().to_string();
-        let matched_peer = vault.find_peer_by_ip(&ip_str).cloned();
-        let auth = matched_peer.as_ref().and_then(|p| {
-            decode_hex_32(&p.shared_key_hex).ok().map(|sk| AuthCreds {
-                pc_id: vault.pc_id.clone(),
-                shared_key: sk,
-            })
-        });
-        let client = Arc::new(PocketFsClient::with_auth(addr, pool, auth));
-        if let Some(ref p) = matched_peer {
-            client.set_reconnect_hook(make_reconnect_hook(p.device_id.clone()));
-        }
-        let pong = client.ping().context("Direct TCP ping failed")?;
-        let dev = if let Some(p) = matched_peer {
-            AdbDevice {
-                serial: p.device_id,
-                model: p.name.clone(),
-                display_name: sanitize_device_name(&p.name),
+    // LAN / hotspot: every connection is confirmed with the dual one-time code.
+    let lan_target: Option<(SocketAddr, Option<String>)> = if let Some(addr) = peer {
+        Some((addr, None))
+    } else if direct || serial.is_none() {
+        let peers = discover_edgelink_v2(&vault, Duration::from_millis(1200)).unwrap_or_default();
+        match peers.len() {
+            0 => None,
+            1 => Some((peers[0].addr, Some(peers[0].device_id.clone()))),
+            _ => {
+                println!("发现多台手机:");
+                for (i, p) in peers.iter().enumerate() {
+                    println!("  [{i}] {} at {} via {}", p.name, p.addr, p.channel);
+                }
+                print!("选择要连接的序号: ");
+                std::io::stdout().flush().ok();
+                let mut line = String::new();
+                std::io::stdin().lock().read_line(&mut line)?;
+                let idx: usize = line.trim().parse().context("无效序号")?;
+                let p = peers.get(idx).context("无效序号")?;
+                Some((p.addr, Some(p.device_id.clone())))
             }
-        } else {
-            make_peer_device(addr.ip(), addr.port(), None).0
-        };
-        println!("Direct LAN connected: {addr} ({pong})");
+        }
+    } else {
+        None
+    };
+
+    if let Some((addr, device_id)) = lan_target {
+        let (creds, info) = cli_handshake(addr)?;
+        let client = Arc::new(PocketFsClient::with_auth(addr, pool, Some(creds)));
+        if let Some(id) = &device_id {
+            client.set_reconnect_hook(make_reconnect_hook(id.clone()));
+            vault.upsert_peer(PairedPeer {
+                device_id: id.clone(),
+                name: info.name.clone(),
+                pubkey_hex: String::new(),
+                shared_key_hex: String::new(),
+                last_known_ips: vec![addr.ip().to_string()],
+                auto_mount: true,
+            });
+            let _ = save_vault(&vault);
+        }
+        let pong = client.ping().context("加密通道建立后 PING 失败")?;
+        println!("已连接: {addr} ({pong})");
         mounts.push(DeviceMount {
-            device: dev,
+            device: AdbDevice {
+                serial: device_id.unwrap_or_else(|| addr.to_string()),
+                model: info.name.clone(),
+                display_name: sanitize_device_name(&info.name),
+            },
             fs: CachedRemoteFs::new(client, cache_cfg.clone()),
         });
         return Ok((guards, mounts));
     }
-
-    // Try EdgeLink v2 ADB-free discovery
-    if direct || serial.is_none() {
-        let peers = discover_edgelink_v2(&vault, Duration::from_millis(1200)).unwrap_or_default();
-        let mut vault_dirty = false;
-        for p in peers {
-            if let Some(paired) = vault.find_peer(&p.device_id).cloned() {
-                if let Ok(sk) = decode_hex_32(&paired.shared_key_hex) {
-                    let client = Arc::new(PocketFsClient::with_auth(
-                        p.addr,
-                        pool,
-                        Some(AuthCreds {
-                            pc_id: vault.pc_id.clone(),
-                            shared_key: sk,
-                        }),
-                    ));
-                    client.set_reconnect_hook(make_reconnect_hook(p.device_id.clone()));
-                    if let Ok(pong) = client.ping() {
-                        println!(
-                            "EdgeLink v2 connected [{}]: {} at {} ({})",
-                            p.channel, p.name, p.addr, pong
-                        );
-                        vault.record_peer_ip(&p.device_id, &p.addr.ip().to_string());
-                        vault_dirty = true;
-                        mounts.push(DeviceMount {
-                            device: AdbDevice {
-                                serial: p.device_id,
-                                model: p.name.clone(),
-                                display_name: sanitize_device_name(&p.name),
-                            },
-                            fs: CachedRemoteFs::new(client, cache_cfg.clone()),
-                        });
-                    }
-                }
-            } else {
-                println!(
-                    "Discovered unpaired EdgeLink v2 device: {} at {} (run `pocketfs pair` to trust)",
-                    p.name, p.addr
-                );
-            }
-        }
-        if vault_dirty {
-            let _ = save_vault(&vault);
-        }
-        if !mounts.is_empty() {
-            return Ok((guards, mounts));
-        }
-        if direct {
-            println!("No paired EdgeLink v2 peers reachable, falling back to ADB...");
-        }
+    if direct {
+        println!("未发现局域网手机，回退到 ADB...");
     }
 
     let mut devs = list_devices(adb)?;
@@ -220,14 +225,15 @@ fn connect_devices(
         devs.retain(|d| d.serial == s);
     }
     if devs.is_empty() {
-        bail!("No matching paired EdgeLink v2 peers or ADB devices connected");
+        bail!("No reachable EdgeLink v2 phones or ADB devices");
     }
 
     for (idx, dev) in devs.iter().enumerate() {
-        let remote_port = 19600 + idx as u16;
+        let remote_port = ADB_AGENT_BASE_PORT + idx as u16;
         println!("Starting PocketFS agent on {} ({})...", dev.serial, dev.model);
         let guard = deploy_and_start_agent(adb, dev, apk_path, remote_port, remote_root)?;
-        let client = Arc::new(PocketFsClient::new(guard.addr(), pool));
+        let client = Arc::new(PocketFsClient::with_auth(guard.addr(), pool, Some(guard.creds.clone())));
+        client.ping().context("ADB agent rejected the session token")?;
         mounts.push(DeviceMount {
             device: dev.clone(),
             fs: CachedRemoteFs::new(client, cache_cfg.clone()),
@@ -235,75 +241,6 @@ fn connect_devices(
         guards.push(guard);
     }
     Ok((guards, mounts))
-}
-
-fn run_cli_pair(peer_addr: Option<SocketAddr>) -> Result<()> {
-    let mut vault = load_or_create_vault()?;
-    let target_addr = if let Some(addr) = peer_addr {
-        addr
-    } else {
-        println!("Scanning via EdgeLink v2 (UDP :27204 / mDNS / USB RNDIS)...");
-        let peers = discover_edgelink_v2(&vault, Duration::from_millis(1500))?;
-        if peers.is_empty() {
-            bail!("No EdgeLink v2 devices found on LAN/Hotspot");
-        }
-        for (i, p) in peers.iter().enumerate() {
-            println!(
-                "  [{}] {} ({}) at {} via {} [{}]",
-                i,
-                p.name,
-                p.device_id,
-                p.addr,
-                p.channel,
-                if p.paired { "已配对" } else { "未配对" }
-            );
-        }
-        peers[0].addr
-    };
-
-    let pc_pub = decode_hex_32(&vault.pc_pubkey_hex)?;
-    let client = PocketFsClient::new(target_addr, 2);
-    let init = client.pair_init(&vault.pc_id, &vault.pc_name, &pc_pub)?;
-    let phone_pub_hex = hex::encode(init.phone_pubkey);
-    let shared_key = derive_shared_key(&vault.pc_privkey_hex, &phone_pub_hex)?;
-    let sas = compute_sas_code(&shared_key, &pc_pub, &init.phone_pubkey);
-
-    println!(
-        "\n=== EdgeLink v2 6位安全校验码: {} ===\n请在手机「{}」上核对校验码并点击「允许挂载 / 信任此电脑」...",
-        sas, init.device_name
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut approved = init.status == 1;
-    while !approved && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(500));
-        match client.pair_status(&vault.pc_id)? {
-            1 => {
-                approved = true;
-                break;
-            }
-            2 => bail!("Pairing rejected on phone"),
-            _ => {}
-        }
-    }
-    if !approved {
-        bail!("Pairing timed out");
-    }
-
-    vault.upsert_peer(PairedPeer {
-        device_id: init.device_id.clone(),
-        name: init.device_name.clone(),
-        pubkey_hex: phone_pub_hex,
-        shared_key_hex: hex::encode(shared_key),
-        last_known_ips: vec![target_addr.ip().to_string()],
-        auto_mount: true,
-    });
-    save_vault(&vault)?;
-    println!(
-        "配对成功！已写入共享信任库 ({})。",
-        pocketfs_core::edgelink::vault_path().display()
-    );
-    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -323,7 +260,7 @@ fn main() -> Result<()> {
             println!("=== EdgeLink v2 Peers (No ADB needed) ===");
             for p in discover_edgelink_v2(&vault, Duration::from_millis(1200)).unwrap_or_default() {
                 println!(
-                    "  {}\tname={}\tid={}\tpaired={}\tvia={}",
+                    "  {}\tname={}\tid={}\tknown={}\tvia={}",
                     p.addr, p.name, p.device_id, p.paired, p.channel
                 );
             }
@@ -331,9 +268,6 @@ fn main() -> Result<()> {
             for d in list_devices(&adb).unwrap_or_default() {
                 println!("  {}\tmodel={}\tfolder={}", d.serial, d.model, d.display_name);
             }
-        }
-        Commands::Pair { peer } => {
-            run_cli_pair(peer)?;
         }
         Commands::Mount {
             drive,

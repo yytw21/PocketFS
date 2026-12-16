@@ -3,6 +3,7 @@ package com.pocketfs.agent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
+import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
@@ -21,21 +22,44 @@ import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * Browser-based file share. Security model:
+ *  - 6-digit PIN shown only on the sender's screen; 5 wrong tries lock that IP out and
+ *    20 wrong tries in total end the share, so brute force is not possible.
+ *  - Nothing about the files (not even previews) is served before the PIN is verified.
+ *  - Reject/Block need POST plus a per-session page nonce (no drive-by GET/CSRF kills).
+ *  - The share ends automatically after 30 minutes, or when rejected/blocked.
+ */
 object WebShareServer {
     const val DEFAULT_PORT = 19680
+    private const val TAG = "PocketFS"
+    private const val MAX_FAILS_PER_IP = 5
+    private const val MAX_FAILS_TOTAL = 20
+    private const val SESSION_TTL_MIN = 30L
 
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
+    private val timer = Executors.newSingleThreadScheduledExecutor()
     private val sharedFiles = CopyOnWriteArrayList<File>()
     private val blockedIps = ConcurrentHashMap.newKeySet<String>()
     private val authorizedTokens = ConcurrentHashMap.newKeySet<String>()
+    private val failsPerIp = ConcurrentHashMap<String, AtomicInteger>()
+    private val failsTotal = AtomicInteger(0)
+    private val rng = SecureRandom()
+    @Volatile
+    private var expiryTask: java.util.concurrent.ScheduledFuture<*>? = null
 
     @Volatile
-    var sessionPin: String = "0000"
+    var sessionPin: String = "000000"
         private set
+
+    @Volatile
+    private var pageNonce: String = ""
 
     @Volatile
     var sessionActive: Boolean = false
@@ -44,11 +68,20 @@ object WebShareServer {
     @Volatile
     var onStatusCallback: ((String) -> Unit)? = null
 
+    private fun randomHex(n: Int): String {
+        val b = ByteArray(n)
+        rng.nextBytes(b)
+        return b.joinToString("") { "%02x".format(it) }
+    }
+
     fun setSharedFiles(files: List<File>) {
         sharedFiles.clear()
         sharedFiles.addAll(files.filter { it.exists() && it.isFile })
         authorizedTokens.clear()
-        sessionPin = "%04d".format(SecureRandom().nextInt(10000))
+        failsPerIp.clear()
+        failsTotal.set(0)
+        sessionPin = "%06d".format(rng.nextInt(1_000_000))
+        pageNonce = randomHex(16)
         sessionActive = sharedFiles.isNotEmpty()
     }
 
@@ -60,6 +93,8 @@ object WebShareServer {
         if (!running.compareAndSet(false, true)) return
         val ss = ServerSocket(port, 32)
         serverSocket = ss
+        expiryTask?.cancel(false)
+        expiryTask = timer.schedule({ endSession("分享已超过 $SESSION_TTL_MIN 分钟，已自动关闭") }, SESSION_TTL_MIN, TimeUnit.MINUTES)
         pool.execute {
             while (running.get()) {
                 try {
@@ -74,12 +109,23 @@ object WebShareServer {
 
     fun stop() {
         running.set(false)
+        expiryTask?.cancel(false)
+        expiryTask = null
         sessionActive = false
+        sharedFiles.clear()
+        authorizedTokens.clear()
+        NfcNdefHceService.currentShareUrl = null
         try {
             serverSocket?.close()
         } catch (_: Exception) {
         }
         serverSocket = null
+    }
+
+    private fun endSession(msg: String) {
+        if (!running.get()) return
+        stop()
+        onStatusCallback?.invoke(msg)
     }
 
     fun getLocalShareUrl(port: Int = DEFAULT_PORT): String {
@@ -108,6 +154,9 @@ object WebShareServer {
         return "http://$bestIp:$port/"
     }
 
+    private fun queryParam(query: String, name: String): String =
+        query.split('&').firstOrNull { it.startsWith("$name=") }?.removePrefix("$name=")?.trim() ?: ""
+
     private fun handleHttp(socket: Socket) {
         try {
             socket.use { s ->
@@ -117,6 +166,7 @@ object WebShareServer {
                 val out = BufferedOutputStream(s.getOutputStream(), 65536)
 
                 val requestLine = reader.readLine() ?: return
+                if (requestLine.length > 4096) return
                 val parts = requestLine.split(' ')
                 if (parts.size < 2) return
                 val method = parts[0]
@@ -125,34 +175,23 @@ object WebShareServer {
                 val query = rawTarget.substringAfter('?', "")
 
                 var rangeHeader: String? = null
-                var contentLength = 0
+                var headerCount = 0
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isEmpty()) break
+                    if (++headerCount > 100) return
                     if (line.startsWith("Range:", ignoreCase = true)) {
                         rangeHeader = line.substringAfter(':').trim()
-                    } else if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                        contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
-                    }
-                }
-
-                if (contentLength > 0 && contentLength < 8192) {
-                    val bodyChars = CharArray(contentLength)
-                    var read = 0
-                    while (read < contentLength) {
-                        val n = reader.read(bodyChars, read, contentLength - read)
-                        if (n <= 0) break
-                        read += n
                     }
                 }
 
                 if (blockedIps.contains(remoteIp)) {
-                    writeText(out, 403, "Forbidden", "text/html; charset=utf-8", "<h3>已被屏蔽：此会话已拉黑</h3>")
+                    writeText(out, 403, "Forbidden", "text/html; charset=utf-8", "<h3>访问已被拒绝。</h3>")
                     return
                 }
 
                 if (!sessionActive) {
-                    writeText(out, 410, "Gone", "text/html; charset=utf-8", "<h3>分享已结束或已被接收方拒绝，未传输任何文件。</h3>")
+                    writeText(out, 410, "Gone", "text/html; charset=utf-8", "<h3>分享已结束，未传输任何文件。</h3>")
                     return
                 }
 
@@ -161,77 +200,76 @@ object WebShareServer {
                     return
                 }
 
-                if (rawPath == "/reject" && (method == "POST" || method == "GET")) {
-                    sessionActive = false
-                    sharedFiles.clear()
-                    authorizedTokens.clear()
-                    onStatusCallback?.invoke("接收方 ($remoteIp) 已拒绝接收，未发送任何文件")
-                    writeText(out, 200, "OK", "text/html; charset=utf-8", "<h3>已拒绝接收。发送通道已关闭，您的设备未下载任何文件。</h3>")
-                    return
-                }
-
-                if (rawPath == "/block" && (method == "POST" || method == "GET")) {
-                    blockedIps.add(remoteIp)
-                    sessionActive = false
-                    sharedFiles.clear()
-                    authorizedTokens.clear()
-                    onStatusCallback?.invoke("接收方 ($remoteIp) 已选择拉黑并中断分享")
-                    writeText(out, 200, "OK", "text/html; charset=utf-8", "<h3>已拉黑并屏蔽本次分享，后续请求将被拦截。</h3>")
+                if (rawPath == "/reject" || rawPath == "/block") {
+                    if (method != "POST" || !SecureSession.ctEquals(
+                            queryParam(query, "n").toByteArray(), pageNonce.toByteArray()
+                        )
+                    ) {
+                        writeText(out, 403, "Forbidden", "text/plain", "Forbidden")
+                        return
+                    }
+                    val isBlock = rawPath == "/block"
+                    if (isBlock) blockedIps.add(remoteIp)
+                    writeText(
+                        out, 200, "OK", "text/html; charset=utf-8",
+                        if (isBlock) "<h3>已拉黑并结束本次分享。</h3>" else "<h3>已拒绝接收。发送通道已关闭，未下载任何文件。</h3>"
+                    )
+                    endSession(
+                        if (isBlock) "接收方 ($remoteIp) 已拉黑并中断分享" else "接收方 ($remoteIp) 已拒绝接收，未发送任何文件"
+                    )
                     return
                 }
 
                 if (rawPath == "/verify") {
-                    val pin = query.split('&')
-                        .firstOrNull { it.startsWith("pin=") }
-                        ?.removePrefix("pin=")
-                        ?.trim()
-                        ?: ""
-                    if (pin == sessionPin) {
-                        val token = java.util.UUID.randomUUID().toString()
+                    if (method != "POST") {
+                        writeText(out, 405, "Method Not Allowed", "text/plain", "POST only")
+                        return
+                    }
+                    val pin = queryParam(query, "pin")
+                    if (SecureSession.ctEquals(pin.toByteArray(), sessionPin.toByteArray())) {
+                        val token = randomHex(16)
                         authorizedTokens.add(token)
                         onStatusCallback?.invoke("接收方 ($remoteIp) 通过安全码校验，开始下载")
                         writeText(out, 200, "OK", "application/json", "{\"ok\":true,\"token\":\"$token\"}")
                     } else {
+                        val ipFails = failsPerIp.computeIfAbsent(remoteIp) { AtomicInteger(0) }.incrementAndGet()
+                        val total = failsTotal.incrementAndGet()
+                        if (ipFails >= MAX_FAILS_PER_IP) blockedIps.add(remoteIp)
                         writeText(out, 403, "Forbidden", "application/json", "{\"ok\":false,\"error\":\"安全码错误\"}")
+                        if (total >= MAX_FAILS_TOTAL) endSession("安全码错误次数过多，分享已自动关闭")
                     }
                     return
                 }
 
+                // Everything below reveals file content: PIN token required.
+                val token = queryParam(query, "token")
+                if (token.isEmpty() || !authorizedTokens.contains(token)) {
+                    writeText(out, 403, "Forbidden", "text/html; charset=utf-8", "<h3>请先输入发送方屏幕上的安全码。</h3>")
+                    return
+                }
+
+                val files = sharedFiles.toList()
+                fun fileIdx(prefix: String): Int? = rawPath.removePrefix(prefix).substringBefore('/').toIntOrNull()
+                    ?.takeIf { it >= 0 && it < files.size }
+
                 if (rawPath.startsWith("/preview/")) {
-                    val idx = rawPath.removePrefix("/preview/").substringBefore('/').toIntOrNull()
-                    val files = sharedFiles.toList()
-                    if (idx == null || idx < 0 || idx >= files.size) {
-                        writeText(out, 404, "Not Found", "text/plain", "Not found")
-                        return
-                    }
-                    servePreview(out, files[idx])
+                    val idx = fileIdx("/preview/")
+                    if (idx == null) writeText(out, 404, "Not Found", "text/plain", "Not found")
+                    else servePreview(out, files[idx])
                     return
                 }
 
                 if (rawPath.startsWith("/download/")) {
-                    val token = query.split('&')
-                        .firstOrNull { it.startsWith("token=") }
-                        ?.removePrefix("token=")
-                        ?.trim()
-                        ?: ""
-                    if (!authorizedTokens.contains(token)) {
-                        writeText(out, 403, "Forbidden", "text/html; charset=utf-8", "<h3>未通过防误触安全码校验，禁止下载。</h3>")
-                        return
-                    }
-                    val idxStr = rawPath.removePrefix("/download/").substringBefore('/')
-                    val idx = idxStr.toIntOrNull()
-                    val files = sharedFiles.toList()
-                    if (idx == null || idx < 0 || idx >= files.size) {
-                        writeText(out, 404, "Not Found", "text/plain", "File not found")
-                        return
-                    }
-                    serveFile(out, files[idx], method == "HEAD", rangeHeader)
+                    val idx = fileIdx("/download/")
+                    if (idx == null) writeText(out, 404, "Not Found", "text/plain", "File not found")
+                    else serveFile(out, files[idx], method == "HEAD", rangeHeader)
                     return
                 }
 
                 writeText(out, 404, "Not Found", "text/plain", "Not Found")
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.d(TAG, "web share request failed: ${e.javaClass.simpleName}")
         }
     }
 
@@ -264,8 +302,13 @@ object WebShareServer {
         if (mime.startsWith("text/") || ext in setOf("txt", "md", "log", "json", "xml", "csv")) {
             val maxRead = minOf(file.length(), 4096L).toInt()
             val buf = ByteArray(maxRead)
-            FileInputStream(file).use { it.read(buf) }
-            writeText(out, 200, "OK", "text/plain; charset=utf-8", String(buf, StandardCharsets.UTF_8))
+            val n = FileInputStream(file).use { it.read(buf) }.coerceAtLeast(0)
+            // Decode leniently: a 4 KiB cut may split a multi-byte character.
+            val text = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+                .decode(java.nio.ByteBuffer.wrap(buf, 0, n)).toString()
+            writeText(out, 200, "OK", "text/plain; charset=utf-8", text)
             return
         }
         writeText(out, 200, "OK", "text/plain; charset=utf-8", "(该文件类型不支持内容预览)")
@@ -284,29 +327,39 @@ object WebShareServer {
         val total = file.length()
         val mime = BluetoothShareHelper.mimeTypeFor(file)
         val encodedName = URLEncoder.encode(file.name, "UTF-8").replace("+", "%20")
+        // Header-safe ASCII fallback name: no quotes, backslashes or control chars.
+        val asciiName = file.name.map { c -> if (c.code in 0x20..0x7E && c != '"' && c != '\\') c else '_' }.joinToString("")
 
         var start = 0L
-        var end = (total - 1).coerceAtLeast(0L)
+        var end = total - 1
         var isPartial = false
 
         if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
             val spec = rangeHeader.removePrefix("bytes=").substringBefore(',').trim()
             val dash = spec.indexOf('-')
-            if (dash >= 0) {
-                val sPart = spec.substring(0, dash).trim()
-                val ePart = spec.substring(dash + 1).trim()
-                if (sPart.isNotEmpty()) {
-                    start = sPart.toLongOrNull() ?: 0L
-                    end = if (ePart.isNotEmpty()) (ePart.toLongOrNull() ?: end) else end
-                } else if (ePart.isNotEmpty()) {
-                    val suffix = ePart.toLongOrNull() ?: 0L
-                    start = (total - suffix).coerceAtLeast(0L)
-                }
-                if (start <= end && start < total) {
-                    end = end.coerceAtMost(total - 1)
-                    isPartial = true
+            val sPart = if (dash >= 0) spec.substring(0, dash).trim() else ""
+            val ePart = if (dash >= 0) spec.substring(dash + 1).trim() else ""
+            var rs: Long? = null
+            var re: Long? = null
+            if (dash >= 0 && sPart.isNotEmpty()) {
+                rs = sPart.toLongOrNull()
+                re = if (ePart.isNotEmpty()) ePart.toLongOrNull() else total - 1
+            } else if (dash >= 0 && ePart.isNotEmpty()) {
+                val suffix = ePart.toLongOrNull()
+                if (suffix != null && suffix > 0) {
+                    rs = (total - suffix).coerceAtLeast(0L)
+                    re = total - 1
                 }
             }
+            if (rs == null || re == null || rs < 0 || rs > re || rs >= total) {
+                val hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$total\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+                return
+            }
+            start = rs
+            end = re.coerceAtMost(total - 1)
+            isPartial = true
         }
 
         val contentLen = if (total == 0L) 0L else (end - start + 1)
@@ -319,7 +372,7 @@ object WebShareServer {
             if (isPartial) {
                 append("Content-Range: bytes $start-$end/$total\r\n")
             }
-            append("Content-Disposition: attachment; filename=\"${file.name}\"; filename*=UTF-8''$encodedName\r\n")
+            append("Content-Disposition: attachment; filename=\"$asciiName\"; filename*=UTF-8''$encodedName\r\n")
             append("Connection: close\r\n\r\n")
         }
         out.write(headers.toByteArray(StandardCharsets.UTF_8))
@@ -349,29 +402,31 @@ object WebShareServer {
         body: String
     ) {
         val bytes = body.toByteArray(StandardCharsets.UTF_8)
-        val hdr = "HTTP/1.1 $code $reason\r\nContent-Type: $contentType\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        val hdr = "HTTP/1.1 $code $reason\r\nContent-Type: $contentType\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         out.write(hdr.toByteArray(StandardCharsets.UTF_8))
         out.write(bytes)
         out.flush()
     }
 
+    private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
+
     private fun buildIndexHtml(): String {
         val files = sharedFiles.toList()
-        val sender = "${Build.MANUFACTURER} ${Build.MODEL}"
+        val sender = esc("${Build.MANUFACTURER} ${Build.MODEL}")
         val items = files.mapIndexed { idx, f ->
             val sizeKb = String.format("%.1f KB", f.length() / 1024.0)
-            val escName = f.name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             val mime = BluetoothShareHelper.mimeTypeFor(f)
             val ext = f.extension.lowercase()
             val warn = if (ext == "apk") "<div class='warn'>⚠️ 安装包 (.apk) 存在安全风险，请确认发送方可信！</div>" else ""
-            val previewHtml = when {
-                mime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp") ->
-                    "<img class='prev-img' src='/preview/$idx' alt='preview'>"
-                mime.startsWith("text/") || ext in setOf("txt", "md", "log", "json", "xml", "csv") ->
-                    "<iframe class='prev-txt' src='/preview/$idx'></iframe>"
-                else -> "<div class='meta'>(此类型不支持内容预览，请核对文件名)</div>"
+            val kind = when {
+                mime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp") -> "img"
+                mime.startsWith("text/") || ext in setOf("txt", "md", "log", "json", "xml", "csv") -> "txt"
+                else -> "none"
             }
-            "<div class='card'><div class='name'>$escName</div><div class='meta'>$sizeKb · $mime</div>$warn$previewHtml<a class='btn dl-link' style='display:none' data-idx='$idx' href='#'>确认下载</a></div>"
+            "<div class='card'><div class='name'>${esc(f.name)}</div><div class='meta'>$sizeKb · ${esc(mime)}</div>$warn" +
+                "<div class='prev' data-idx='$idx' data-kind='$kind'></div>" +
+                "<a class='btn dl-link' style='display:none' data-idx='$idx' href='#'>下载</a></div>"
         }.joinToString("\n")
 
         return """
@@ -386,10 +441,10 @@ object WebShareServer {
               .name{font-weight:600;word-break:break-all}
               .meta{font-size:12px;color:#94a3b8}
               .warn{background:#7f1d1d;color:#fecaca;padding:8px;border-radius:8px;font-size:12px}
-              .prev-img{max-width:100%;max-height:240px;object-fit:contain;border-radius:8px;background:#020617}
-              .prev-txt{width:100%;height:120px;border:none;border-radius:8px;background:#f8fafc}
+              .prev img{max-width:100%;max-height:240px;object-fit:contain;border-radius:8px;background:#020617}
+              .prev iframe{width:100%;height:120px;border:none;border-radius:8px;background:#f8fafc}
               .gate{background:#1e293b;border-radius:12px;padding:14px;margin-bottom:12px}
-              input{width:140px;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:16px;text-align:center}
+              input{width:160px;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:16px;text-align:center}
               .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
               .btn{border:none;background:#0284c7;color:#fff;text-decoration:none;padding:10px 14px;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer}
               .btn-rej{background:#dc2626}
@@ -397,37 +452,44 @@ object WebShareServer {
             </style></head>
             <body>
               <h2>是否接收来自 $sender 的文件？</h2>
-              <div class='sub'>当前未下载任何文件。您可先预览，拒绝则不会接收任何数据。</div>
-              $items
+              <div class='sub'>当前未下载任何文件。输入安全码后可预览和下载；拒绝则不会接收任何数据。</div>
               <div class='gate'>
-                <div>防误触验证：请输入发送方屏幕上的 <b>4位安全码</b></div>
+                <div>请输入发送方屏幕上的 <b>6 位安全码</b></div>
                 <div class='row'>
-                  <input id='pin' maxlength='4' placeholder='4位安全码' inputmode='numeric'>
-                  <button class='btn' onclick='verifyPin()'>验证并解锁下载</button>
+                  <input id='pin' maxlength='6' placeholder='6 位安全码' inputmode='numeric'>
+                  <button class='btn' onclick='verifyPin()'>验证</button>
                 </div>
                 <div id='msg' class='meta' style='margin-top:8px'></div>
                 <div class='row'>
-                  <button class='btn btn-rej' onclick='doAction("/reject")'>否 · 拒绝接收</button>
+                  <button class='btn btn-rej' onclick='doAction("/reject")'>拒绝接收</button>
                   <button class='btn btn-blk' onclick='doAction("/block")'>拉黑并屏蔽</button>
                 </div>
               </div>
+              $items
               <script>
+                const NONCE='$pageNonce';
                 async function verifyPin(){
                   const p=document.getElementById('pin').value.trim();
-                  const r=await fetch('/verify?pin='+encodeURIComponent(p));
-                  const j=await r.json();
+                  const r=await fetch('/verify?pin='+encodeURIComponent(p),{method:'POST'});
+                  const j=await r.json().catch(()=>({ok:false}));
                   if(j.ok){
-                    document.getElementById('msg').innerText='验证成功，请点击上方按钮下载';
+                    const t=encodeURIComponent(j.token);
+                    document.getElementById('msg').innerText='验证成功，可预览并下载';
                     document.querySelectorAll('.dl-link').forEach(a=>{
-                      a.href='/download/'+a.dataset.idx+'?token='+encodeURIComponent(j.token);
+                      a.href='/download/'+a.dataset.idx+'?token='+t;
                       a.style.display='inline-block';
                     });
+                    document.querySelectorAll('.prev').forEach(d=>{
+                      const src='/preview/'+d.dataset.idx+'?token='+t;
+                      if(d.dataset.kind==='img'){const i=document.createElement('img');i.src=src;d.appendChild(i);}
+                      else if(d.dataset.kind==='txt'){const f=document.createElement('iframe');f.src=src;f.sandbox='';d.appendChild(f);}
+                    });
                   }else{
-                    document.getElementById('msg').innerText='安全码错误，请核对发送方屏幕';
+                    document.getElementById('msg').innerText='安全码错误（多次错误将被拒绝访问）';
                   }
                 }
                 async function doAction(path){
-                  const r=await fetch(path,{method:'POST'});
+                  const r=await fetch(path+'?n='+NONCE,{method:'POST'});
                   document.body.innerHTML='<div style="padding:24px;font-family:sans-serif">'+await r.text()+'</div>';
                 }
               </script>

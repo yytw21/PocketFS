@@ -11,13 +11,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn find_apk() -> PathBuf {
-    let candidates = [
-        PathBuf::from(r"C:\Program Files\PocketFS\pocketfs-agent.apk"),
-        PathBuf::from(r"android\app\build\outputs\apk\debug\app-debug.apk"),
-        PathBuf::from(
-            r"android\app\build\outputs\apk\debug\app-debug.apk",
-        ),
-    ];
+    let mut candidates = Vec::new();
+    if let Ok(p) = std::env::var("POCKETFS_APK") {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        candidates.push(dir.join("pocketfs-agent.apk"));
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\PocketFS\pocketfs-agent.apk"));
+    candidates.push(PathBuf::from(r"android\app\build\outputs\apk\debug\app-debug.apk"));
     for c in candidates {
         if c.exists() {
             return c;
