@@ -72,6 +72,7 @@ pub struct GuiState {
     /// after the app restarts every phone must be verified again with the dual code.
     pub sessions: Mutex<HashMap<String, (AuthCreds, String)>>,
     pub mount_handle: Mutex<Option<WinFspMountHandle>>,
+    pub is_mounted: AtomicBool,
     pub router: Mutex<Option<Arc<PocketFsRouter>>>,
     pub guards: Mutex<Vec<DeviceAgentGuard>>,
     pub transfer: Arc<TransferHub>,
@@ -91,6 +92,7 @@ impl GuiState {
             pair_tx: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             mount_handle: Mutex::new(None),
+            is_mounted: AtomicBool::new(false),
             router: Mutex::new(None),
             guards: Mutex::new(Vec::new()),
             transfer: TransferHub::new(true, true),
@@ -116,6 +118,7 @@ impl GuiState {
             return;
         }
         let old_mh = self.mount_handle.lock().take();
+        self.is_mounted.store(false, Ordering::SeqCst);
         drop(old_mh);
         *self.router.lock() = None;
         self.devices.lock().clear();
@@ -318,6 +321,7 @@ impl GuiState {
         match WinFspMountHandle::start(&self.drive, "PocketFS", Arc::clone(&router)) {
             Ok(h) => {
                 *mh = Some(h);
+                self.is_mounted.store(true, Ordering::SeqCst);
                 *self.router.lock() = Some(router);
             }
             Err(e) => *self.last_error.lock() = format!("挂载 {} 失败: {e}（是否已安装 WinFsp？盘符是否被占用？）", self.drive),
@@ -429,12 +433,19 @@ pub fn run_gui(state: Arc<GuiState>) -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"));
 
-    // Clean up WinFsp mount, transfer receivers/SendTo shortcuts & ADB guards AFTER window closes
+    // Clean up WinFsp mount, transfer receivers/SendTo shortcuts & ADB guards AFTER window closes.
+    // Cap cleanup wait at 1.2s so closing the window never hangs on a stalled WinFsp or ADB call.
     cleanup_state.transfer.shutdown();
-    let old_mh = cleanup_state.mount_handle.lock().take();
-    drop(old_mh);
-    let old_guards = std::mem::take(&mut *cleanup_state.guards.lock());
-    drop(old_guards);
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let old_mh = cleanup_state.mount_handle.lock().take();
+        cleanup_state.is_mounted.store(false, Ordering::SeqCst);
+        drop(old_mh);
+        let old_guards = std::mem::take(&mut *cleanup_state.guards.lock());
+        drop(old_guards);
+        let _ = done_tx.send(());
+    });
+    let _ = done_rx.recv_timeout(Duration::from_millis(1200));
     if res.is_ok() {
         std::process::exit(0);
     }
@@ -676,7 +687,7 @@ impl PocketFsApp {
     }
 
     fn open_file(&mut self, rel: &str) {
-        let mounted = self.state.mount_handle.lock().is_some();
+        let mounted = self.state.is_mounted.load(Ordering::Relaxed);
         if !mounted {
             self.state.mount_now();
         }
@@ -1034,7 +1045,7 @@ impl PocketFsApp {
         } else {
             0.0
         };
-        let mounted = self.state.mount_handle.lock().is_some();
+        let mounted = self.state.is_mounted.load(Ordering::Relaxed);
 
         let dev_names: Vec<String> = self
             .state
@@ -1235,8 +1246,12 @@ impl PocketFsApp {
             });
             if ui.add_sized([btn_w, 36.0], m_btn).clicked() {
                 if mounted {
-                    let old_mh = self.state.mount_handle.lock().take();
-                    std::thread::spawn(move || drop(old_mh));
+                    let st = Arc::clone(&self.state);
+                    std::thread::spawn(move || {
+                        let old_mh = st.mount_handle.lock().take();
+                        st.is_mounted.store(false, Ordering::SeqCst);
+                        drop(old_mh);
+                    });
                 } else {
                     let st = Arc::clone(&self.state);
                     std::thread::spawn(move || st.mount_now());
@@ -1347,7 +1362,14 @@ impl PocketFsApp {
                                 });
                             }
                             ui.label(RichText::new(&pstate.status_msg).size(12.0).color(Color32::from_rgb(30, 64, 175)));
-                            if !busy && ui.small_button("关闭").clicked() {
+                            if !busy {
+                                if ui.small_button("关闭").clicked() {
+                                    *self.state.pairing.lock() = None;
+                                }
+                            } else if !pstate.awaiting_code && ui.small_button("取消").clicked() {
+                                if let Some(tx) = self.state.pair_tx.lock().as_ref() {
+                                    let _ = tx.send(PairAction::Reject);
+                                }
                                 *self.state.pairing.lock() = None;
                             }
                         });

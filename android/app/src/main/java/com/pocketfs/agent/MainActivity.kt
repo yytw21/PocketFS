@@ -999,12 +999,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        Popups.setForeground(this)
         EdgeLinkHolder.get(this).sessions.listeners.add(sessionListener)
         // Sessions may have changed while paused (e.g. under the verification popup).
         sessionListener()
+        // If a pairing request arrived while we were in the background, show it now.
+        HandshakeRegistry.active()?.let { req ->
+            startActivity(
+                Intent(this, PairVerifyActivity::class.java)
+                    .putExtra(PairVerifyActivity.EXTRA_ID, req.id)
+            )
+        }
     }
 
     override fun onPause() {
+        Popups.clearForeground(this)
         EdgeLinkHolder.get(this).sessions.listeners.remove(sessionListener)
         super.onPause()
     }

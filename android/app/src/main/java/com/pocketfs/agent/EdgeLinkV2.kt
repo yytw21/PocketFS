@@ -256,6 +256,9 @@ object HandshakeRegistry {
 
     fun get(id: Long): PendingHandshake? = pending[id]
 
+    fun active(): PendingHandshake? =
+        pending.values.firstOrNull { !it.decision.isDone && !it.closed }
+
     fun finish(h: PendingHandshake) {
         h.close()
         pending.remove(h.id)
