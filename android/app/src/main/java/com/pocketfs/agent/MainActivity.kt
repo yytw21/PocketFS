@@ -520,7 +520,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             true
         }
-        val connected = edgeLink.sessions.list()
+        // Only PCs with a live connection; offline sessions stay hidden (they exist only so
+        // a PC can reconnect silently after a short network drop).
+        val connected = edgeLink.sessions.list().filter { it.online }
 
         // 1. 本机服务状态卡片
         val statusCard = LinearLayout(this).apply {
@@ -553,9 +555,11 @@ class MainActivity : AppCompatActivity() {
         })
         contentContainer.addView(statusCard)
 
+        backgroundGuardCard()?.let { contentContainer.addView(it) }
+
         // 2. 当前已连接的电脑（每次连接都需双端输入一次性验证码）
         contentContainer.addView(TextView(this).apply {
-            text = "已验证的电脑（在线 ${connected.count { it.online }} / 共 ${connected.size}）"
+            text = "当前已连接的电脑 (${connected.size})"
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#6B7280"))
@@ -581,11 +585,7 @@ class MainActivity : AppCompatActivity() {
                 if (idx > 0) pcCard.addView(hairlineDivider())
                 pcCard.addView(
                     buildMenuRow(
-                        label = if (pc.online) {
-                            "${pc.peerName} (${pc.peerIp}) · 在线 · 点击断开"
-                        } else {
-                            "${pc.peerName} (${pc.peerIp}) · 已断线（10 分钟内可自动恢复）· 点击移除"
-                        },
+                        label = "${pc.peerName} (${pc.peerIp}) · 点击断开",
                         drawable = PocketIcons.badgeIcon(this, PocketIcons.Kind.LOGO, "#059669", 30),
                         onClick = {
                             edgeLink.sessions.revoke(pc.sessionId)
@@ -661,6 +661,69 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
                 leftMargin = dp(56)
             }
+        }
+    }
+
+    /**
+     * OEM systems such as ColorOS freeze apps about 15 s after they leave the screen, even
+     * with a foreground service and a wake lock held; a frozen app accepts no connections and
+     * a mounted drive on the PC hangs. Only the user can exempt the app, in system settings.
+     * Measured on an OPPO PDRM00 (ColorOS, Android 13): OplusHansManager "freeze uid ... scene: LcdOn".
+     */
+    private fun backgroundGuardCard(): View? {
+        val vendor = Build.MANUFACTURER.lowercase()
+        val hint = when {
+            vendor in setOf("oppo", "oneplus", "realme") ->
+                "设置 → 应用 → PocketFS → 耗电管理（或「后台耗电管理」）→ 开启「允许完全后台行为」，并允许自启动"
+            vendor in setOf("xiaomi", "redmi", "poco") ->
+                "设置 → 应用 → PocketFS → 省电策略 → 选「无限制」，并开启自启动"
+            vendor == "vivo" || vendor == "iqoo" ->
+                "设置 → 电池 → 后台耗电管理 → PocketFS → 选「允许后台高耗电」"
+            vendor == "huawei" || vendor == "honor" ->
+                "设置 → 电池 → 启动管理 → PocketFS → 改为手动管理并全部允许"
+            else -> return null
+        }
+        val prefs = getSharedPreferences("pocketfs_ui", MODE_PRIVATE)
+        if (prefs.getBoolean("bg_guard_done", false)) return null
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg("#FFFBEB", 18, "#FDE68A")
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+            addView(TextView(this@MainActivity).apply {
+                text = "需要允许后台运行"
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#92400E"))
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "本机系统会在 PocketFS 退到后台十几秒后将其冻结，电脑上的盘符会卡住、" +
+                    "新的连接请求也收不到。请在系统设置里放行：\n$hint"
+                textSize = 12.5f
+                setTextColor(Color.parseColor("#78350F"))
+                setPadding(0, dp(6), 0, dp(10))
+            })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(pillBtn("打开应用设置", "#F59E0B", "#FFFFFF", "#F59E0B") {
+                    try {
+                        startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                .setData(Uri.parse("package:$packageName"))
+                        )
+                    } catch (_: Exception) {
+                        Toast.makeText(this@MainActivity, "无法打开设置，请手动前往", Toast.LENGTH_SHORT).show()
+                    }
+                })
+                addView(View(this@MainActivity).apply { layoutParams = LinearLayout.LayoutParams(dp(10), 1) })
+                addView(pillBtn("我已设置", "#FFFFFF", "#92400E", "#FDE68A") {
+                    prefs.edit().putBoolean("bg_guard_done", true).apply()
+                    sessionListener()
+                })
+            })
         }
     }
 

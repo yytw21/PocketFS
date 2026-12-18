@@ -107,18 +107,31 @@ class PocketFsServer(
                         }
                         continue
                     }
-                    client.tcpNoDelay = true
-                    client.receiveBufferSize = 512 * 1024
-                    client.sendBufferSize = 512 * 1024
-                    pool.execute {
-                        try {
-                            handleClient(client)
-                        } finally {
-                            connectionSlots.release()
+                    try {
+                        client.tcpNoDelay = true
+                        client.receiveBufferSize = 512 * 1024
+                        client.sendBufferSize = 512 * 1024
+                        pool.execute {
+                            try {
+                                handleClient(client)
+                            } finally {
+                                connectionSlots.release()
+                            }
                         }
+                    } catch (e: Exception) {
+                        // The connection died before its handler started: give the slot back.
+                        connectionSlots.release()
+                        try {
+                            client.close()
+                        } catch (_: IOException) {
+                        }
+                        Log.w(TAG, "could not start connection handler", e)
                     }
-                } catch (_: IOException) {
+                } catch (e: Exception) {
+                    // Never let the accept thread die: the port would stay open but nothing
+                    // would ever be accepted again.
                     if (!running.get()) break
+                    if (e !is IOException) Log.e(TAG, "accept loop error", e)
                 }
             }
         }
@@ -258,6 +271,7 @@ class PocketFsServer(
                                 Protocol.OP_HS_HELLO -> handleHsHello(st, payload, peerIp)
                                 Protocol.OP_HS_REVEAL -> handleHsReveal(st, payload, peerIp)
                                 Protocol.OP_HS_CONFIRM -> handleHsConfirm(st, payload, peerIp)
+                                Protocol.OP_HS_STATUS -> handleHsStatus(st, peerIp)
                                 Protocol.OP_RESUME_INIT -> handleResumeInit(st, payload)
                                 Protocol.OP_RESUME_PROOF -> {
                                     val r = handleResumeProof(st, payload)
@@ -305,6 +319,11 @@ class PocketFsServer(
 
                     writeFrame(output, st, status, reqId, resp)
 
+                    // While a person types the code on each side, the PC polls HS_STATUS once a
+                    // second; allow the whole popup lifetime instead of the short pre-auth limit.
+                    if (op == Protocol.OP_HS_REVEAL && status == Protocol.STATUS_OK) {
+                        s.soTimeout = (HANDSHAKE_USER_TIMEOUT_S * 1000 + 15_000).toInt()
+                    }
                     switchToSecure?.let { (c2s, s2c) ->
                         st.rx = CipherState(c2s)
                         st.tx = CipherState(s2c)
@@ -313,7 +332,8 @@ class PocketFsServer(
                         onActiveConnectionsChanged?.invoke(activeAuthed.incrementAndGet())
                     }
                     if (!st.authenticated && status != Protocol.STATUS_OK &&
-                        (op == Protocol.OP_RESUME_PROOF || op == Protocol.OP_HS_CONFIRM)
+                        (op == Protocol.OP_RESUME_PROOF || op == Protocol.OP_HS_CONFIRM ||
+                            op == Protocol.OP_HS_STATUS)
                     ) {
                         break
                     }
@@ -382,6 +402,23 @@ class PocketFsServer(
         hs.pending = pending
         HandshakeRegistry.onNewRequest?.invoke(pending)
         return Protocol.STATUS_OK to ByteArray(0)
+    }
+
+    /** Lets the PC learn at once that the phone user rejected, gave up or confirmed. */
+    private fun handleHsStatus(st: ConnState, peerIp: String): Pair<Byte, ByteArray> {
+        val hs = st.hs ?: return Protocol.STATUS_EACCES to ByteArray(0)
+        val pending = hs.pending ?: return Protocol.STATUS_EACCES to ByteArray(0)
+        if (System.currentTimeMillis() - pending.createdAtMs > HANDSHAKE_USER_TIMEOUT_S * 1000) {
+            pending.decide(false) // nobody finished in time: close the popup
+        }
+        val decided = pending.decision.getNow(null)
+        if (decided == false || pending.closed) {
+            HandshakeRegistry.finish(pending)
+            hs.pending = null
+            rejectCooldown[peerIp] = System.currentTimeMillis() + REJECT_COOLDOWN_MS
+            return Protocol.STATUS_EACCES to ByteArray(0)
+        }
+        return Protocol.STATUS_OK to byteArrayOf(if (decided == true) 1 else 0)
     }
 
     private fun handleHsConfirm(st: ConnState, payload: ByteArray, peerIp: String): Pair<Byte, ByteArray> {

@@ -13,7 +13,9 @@ use pocketfs_core::edgelink::{
     discover_edgelink_v2, load_or_create_vault, local_pc_identity, sanitize_device_name, save_vault,
     PairedPeer,
 };
-use pocketfs_core::{begin_handshake, AuthCreds, CachedRemoteFs, CodeCheck, PeerInfo, PocketFsClient};
+use pocketfs_core::{
+    begin_handshake, AuthCreds, CachedRemoteFs, CodeCheck, PeerInfo, PhoneState, PocketFsClient,
+};
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -127,24 +129,70 @@ fn default_apk_path() -> PathBuf {
 fn cli_handshake(addr: SocketAddr) -> Result<(AuthCreds, PeerInfo)> {
     let (pc_name, pc_info) = local_pc_identity();
     println!("正在向 {addr} 发起连接请求...");
-    let mut hs = begin_handshake(addr, &pc_name, &pc_info)
-        .context("手机拒绝了连接请求（可能已有其他请求在等待确认，或 30 秒内刚被拒绝）")?;
+    let mut hs = match begin_handshake(addr, &pc_name, &pc_info) {
+        Ok(h) => h,
+        Err(e) => {
+            let hint = e.handshake_hint();
+            return Err(anyhow::Error::new(e).context(hint));
+        }
+    };
     println!();
     println!("手机「{}」({}) 已弹出验证窗口", hs.peer.name, hs.peer.info);
     println!("  ① 请在手机上输入本机验证码:  {}", hs.local_code);
-    let stdin = std::io::stdin();
-    loop {
+    // Read stdin on a helper thread so the phone can be polled while the user types:
+    // a rejection on the phone then ends this prompt within a second.
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        loop {
+            let mut line = String::new();
+            match stdin.lock().read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if line_tx.send(line).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let prompt = || {
         print!("  ② 请输入手机屏幕上显示的 6 位验证码（直接回车 = 拒绝）: ");
         std::io::stdout().flush().ok();
-        let mut line = String::new();
-        stdin.lock().read_line(&mut line)?;
+    };
+    prompt();
+    let mut told_phone_confirmed = false;
+    loop {
+        let line = match line_rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(l) => l,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                match hs.poll_phone() {
+                    PhoneState::Rejected => {
+                        println!();
+                        bail!("手机端已拒绝连接（或验证超时、验证码输错次数过多）");
+                    }
+                    PhoneState::Confirmed if !told_phone_confirmed => {
+                        told_phone_confirmed = true;
+                        println!();
+                        println!("  手机端已确认，只差电脑端输入验证码。");
+                        prompt();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => String::new(),
+        };
         if line.trim().is_empty() {
             hs.reject();
             bail!("已拒绝连接");
         }
         match hs.check_code(&line) {
             CodeCheck::Correct => break,
-            CodeCheck::Wrong { attempts_left } => println!("  验证码不正确，还可尝试 {attempts_left} 次"),
+            CodeCheck::Wrong { attempts_left } => {
+                println!("  验证码不正确，还可尝试 {attempts_left} 次");
+                prompt();
+            }
             CodeCheck::Exhausted => {
                 hs.reject();
                 bail!("验证码错误次数过多，已取消连接");

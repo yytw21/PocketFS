@@ -26,6 +26,8 @@ object Protocol {
     const val OP_HS_CONFIRM: Byte = 0x22
     const val OP_RESUME_INIT: Byte = 0x23
     const val OP_RESUME_PROOF: Byte = 0x24
+    /** PC polls while its user types the code: 0 waiting, 1 phone confirmed; EACCES = rejected. */
+    const val OP_HS_STATUS: Byte = 0x25
 
     const val STATUS_OK: Byte = 0x00
     const val STATUS_ENOENT: Byte = 0x01

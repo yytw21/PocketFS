@@ -83,6 +83,13 @@ class SessionRegistry {
 
     fun create(key: ByteArray, peerName: String, peerInfo: String, peerIp: String): PcSession {
         expire()
+        // The same PC verified again (e.g. after restarting): its old sessions are dead
+        // weight, since the PC kept their keys in memory only. Keep any still in use.
+        for (old in sessions.values) {
+            if (old.sessionId != "adb" && !old.online && old.peerName == peerName && old.peerIp == peerIp) {
+                revoke(old.sessionId)
+            }
+        }
         if (sessions.size >= MAX_SESSIONS) {
             sessions.values.minByOrNull { it.lastUsedMs }?.let { revoke(it.sessionId) }
         }
@@ -159,6 +166,8 @@ class PendingHandshake(
 ) {
     /** true = phone user typed the right code and confirmed; false = rejected/cancelled. */
     val decision = CompletableFuture<Boolean>()
+
+    val createdAtMs: Long = System.currentTimeMillis()
 
     @Volatile
     var pcConfirmed = false

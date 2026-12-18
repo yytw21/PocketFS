@@ -143,6 +143,16 @@ pub struct PendingHandshake {
     code_ok: bool,
 }
 
+/// What the phone user has done so far, as seen by [`PendingHandshake::poll_phone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneState {
+    Waiting,
+    /// The phone user typed the PC code and confirmed; only the PC side is left.
+    Confirmed,
+    /// Rejected, too many wrong codes, timed out, or the phone went away.
+    Rejected,
+}
+
 #[derive(Debug)]
 pub enum CodeCheck {
     Correct,
@@ -168,6 +178,16 @@ impl PendingHandshake {
             CodeCheck::Wrong {
                 attempts_left: self.attempts_left,
             }
+        }
+    }
+
+    /// Asks the phone how its user is doing. Call about once a second while the PC user
+    /// types, so a rejection on the phone shows up on the PC right away.
+    pub fn poll_phone(&mut self) -> PhoneState {
+        match self.conn.plain_rpc(Op::HsStatus, &[], &self.ids) {
+            Ok(r) if r.first() == Some(&1) => PhoneState::Confirmed,
+            Ok(_) => PhoneState::Waiting,
+            Err(_) => PhoneState::Rejected,
         }
     }
 

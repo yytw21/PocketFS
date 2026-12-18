@@ -10,7 +10,9 @@ use pocketfs_core::edgelink::{
     discover_edgelink_v2, load_or_create_vault, local_pc_identity, sanitize_device_name, save_vault,
     DiscoveredPeer, PairedPeer,
 };
-use pocketfs_core::{begin_handshake, AuthCreds, CachedRemoteFs, CodeCheck, FsError, PocketFsClient};
+use pocketfs_core::{
+    begin_handshake, AuthCreds, CachedRemoteFs, CodeCheck, FsError, PhoneState, PocketFsClient,
+};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::os::windows::process::CommandExt;
@@ -204,7 +206,7 @@ impl GuiState {
             let mut hs = match begin_handshake(peer.addr, &pc_name, &pc_info) {
                 Ok(h) => h,
                 Err(e) => {
-                    st.set_pair_status(&format!("手机未接受连接请求：{e}（可能有其他请求待确认，或刚被拒绝需等待 30 秒）"), false);
+                    st.set_pair_status(&format!("{}（{e}）", e.handshake_hint()), false);
                     *st.pair_tx.lock() = None;
                     return;
                 }
@@ -216,8 +218,28 @@ impl GuiState {
                 p.status_msg = "请在手机上输入上方验证码，并在下方输入手机屏幕上的验证码".into();
                 p.awaiting_code = true;
             }
+            let deadline = Instant::now() + Duration::from_secs(185);
+            let mut told_phone_confirmed = false;
             loop {
-                match rx.recv_timeout(Duration::from_secs(180)) {
+                if Instant::now() > deadline {
+                    hs.reject();
+                    st.set_pair_status("验证超时，已取消本次连接", false);
+                    *st.pair_tx.lock() = None;
+                    return;
+                }
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => match hs.poll_phone() {
+                        PhoneState::Rejected => {
+                            st.set_pair_status("手机端已拒绝连接（或验证超时、验证码输错次数过多）", false);
+                            *st.pair_tx.lock() = None;
+                            return;
+                        }
+                        PhoneState::Confirmed if !told_phone_confirmed => {
+                            told_phone_confirmed = true;
+                            st.set_pair_status("手机端已确认，请在下方输入手机上显示的验证码", true);
+                        }
+                        _ => {}
+                    },
                     Ok(PairAction::Submit(code)) => match hs.check_code(&code) {
                         CodeCheck::Correct => break,
                         CodeCheck::Wrong { attempts_left } => {
@@ -230,7 +252,7 @@ impl GuiState {
                             return;
                         }
                     },
-                    Ok(PairAction::Reject) | Err(_) => {
+                    Ok(PairAction::Reject) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                         hs.reject();
                         *st.pairing.lock() = None;
                         *st.pair_tx.lock() = None;

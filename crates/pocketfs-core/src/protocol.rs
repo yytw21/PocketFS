@@ -31,6 +31,8 @@ pub enum Op {
     HsConfirm = 0x22,
     ResumeInit = 0x23,
     ResumeProof = 0x24,
+    /// Handshake progress poll: 0 = waiting, 1 = phone user confirmed; EACCES = rejected.
+    HsStatus = 0x25,
 }
 
 /// Largest encrypted record: 13-byte header + payload + 16-byte GCM tag.
@@ -92,6 +94,25 @@ pub enum FsError {
 }
 
 impl FsError {
+    /// Human-readable reason why a connection request to the phone failed.
+    pub fn handshake_hint(&self) -> &'static str {
+        match self {
+            FsError::Transport(e)
+                if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) =>
+            {
+                // The TCP connect worked but nothing answered: the app process is not running
+                // code. ColorOS/MIUI freeze backgrounded apps even with a foreground service.
+                "手机没有响应：PocketFS 可能被系统后台冻结了。请在手机上打开 PocketFS 后重试，\
+                 并在系统设置里为它开启「允许完全后台行为 / 省电策略无限制」"
+            }
+            FsError::Transport(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                "手机上的 PocketFS 服务没有运行，请在手机上打开 PocketFS"
+            }
+            FsError::Transport(_) => "无法连接到手机，请确认手机和电脑在同一网络",
+            _ => "手机拒绝了连接请求（可能已有其他请求在等待确认，或 30 秒内刚被拒绝）",
+        }
+    }
+
     pub fn from_status(status: Status) -> Self {
         match status {
             Status::Ok => unreachable!("Status::Ok is not an error"),
