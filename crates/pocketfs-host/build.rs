@@ -15,11 +15,15 @@ fn main() {
         );
     }
     let lib_dir = winfsp_dir.join("lib");
-    let bin_dir = winfsp_dir.join("bin");
 
     println!("cargo:rerun-if-changed=native/winfsp_shim.c");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=winfsp-x64");
+    // Delay-load the WinFsp DLL: the executables must start (and explain what is missing)
+    // on a PC without WinFsp. winfsp_fs::load_winfsp() loads the DLL from the WinFsp
+    // install folder, the one matching the installed driver, before the first WinFsp call.
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winfsp-x64.dll");
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
 
     cc::Build::new()
         .file("native/winfsp_shim.c")
@@ -27,16 +31,10 @@ fn main() {
         .warnings(false)
         .compile("winfsp_shim");
 
-    // Copy winfsp-x64.dll next to the target binary so it runs without PATH tweaks
+    // No copy of winfsp-x64.dll goes next to the executables: a copy can mismatch the
+    // installed WinFsp driver. It is loaded from the WinFsp install folder at run time.
     if let Ok(out_dir) = env::var("OUT_DIR") {
         let out_path = PathBuf::from(&out_dir);
-        if let Some(target_dir) = out_path.ancestors().nth(3) {
-            let src_dll = bin_dir.join("winfsp-x64.dll");
-            let dst_dll = target_dir.join("winfsp-x64.dll");
-            if src_dll.exists() {
-                let _ = fs::copy(&src_dll, &dst_dll);
-            }
-        }
 
         // Compile Windows icon resource into pocketfs-gui.exe & pocketfs-host.exe
         println!("cargo:rerun-if-changed=native/pocketfs.rc");

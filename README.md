@@ -24,6 +24,22 @@
   - 接收方先预览、再确认，可以拉黑（按 IP）。
   - 网页直传需输入 6 位 PIN，输错次数有上限，分享会自动过期。
 
+## 安装
+
+从 [Releases](https://github.com/yytw21/PocketFS/releases) 下载两个文件：
+
+- **电脑**：运行 `PocketFS-Setup-<版本>.exe`。安装包已附带：
+  - WinFsp 虚拟磁盘驱动：电脑上没有装 WinFsp 时才会安装。
+  - adb：USB 模式要用。
+  - 手机端 APK：USB 模式下会自动推送到手机。
+
+  安装后从开始菜单或桌面打开 PocketFS。
+- **手机**：安装 `PocketFS-<版本>.apk`，打开后授予“所有文件访问权限”。OPPO、一加、realme、小米等系统上，还需按 App 内的提示允许后台运行。
+
+两边连到同一个 Wi-Fi 或电脑热点后，在电脑端点“连接”，再在两边分别输入对方屏幕上的 6 位验证码即可。
+
+自己构建安装包：`installer\build.ps1 -WinFspMsi <WinFsp 官方 MSI 路径>`。脚本需要 NSIS 3、Android SDK，以及 `android/app/build.gradle.kts` 里说明的签名文件。
+
 ## 安全模型
 
 局域网连接**每一次**都要双端确认。手机上不存储任何长期密钥。
@@ -139,7 +155,6 @@ APK 的查找顺序：环境变量 `POCKETFS_APK` → 程序同目录下的 `poc
 
 ## 已知限制
 
-- 发布版还没有配置正式签名。
 - `MainActivity.kt` 和 `gui.rs` 体积过大，有待拆分。
 - 局域网之外（跨 NAT）的连接不在本项目范围内。
 - **国产定制系统会冻结后台应用。** 在 OPPO PDRM00（ColorOS，Android 13）上实测：PocketFS 退到后台约 15 秒后，系统的 `OplusHansManager` 会把整个应用冻结。前台服务、WakeLock、电池优化白名单都挡不住。冻结后，已挂载的盘符会卡住，新的连接请求也收不到；回到 PocketFS 后会立即恢复。

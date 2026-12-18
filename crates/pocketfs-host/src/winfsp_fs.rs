@@ -959,8 +959,54 @@ pub struct WinFspMountHandle {
 unsafe impl Send for WinFspMountHandle {}
 unsafe impl Sync for WinFspMountHandle {}
 
+/// Loads winfsp-x64.dll from the WinFsp install folder (the DLL is delay-loaded, see
+/// build.rs). Must succeed before any WinFsp function is called: a delay-load failure
+/// would otherwise crash the process.
+pub fn load_winfsp() -> Result<()> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
+    };
+
+    static LOADED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    let r = LOADED.get_or_init(|| unsafe {
+        let mut buf = vec![0u16; 1024];
+        let mut len = (buf.len() * 2) as u32;
+        let key = to_wide_z("SOFTWARE\\WinFsp");
+        let name = to_wide_z("InstallDir");
+        let rc = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        );
+        if rc != 0 {
+            return Err("未安装 WinFsp。请安装 PocketFS 安装包（已附带 WinFsp），\
+                        或从 https://winfsp.dev/rel/ 安装 WinFsp 后重试"
+                .to_string());
+        }
+        let dir = String::from_utf16_lossy(&buf[..(len as usize / 2)]);
+        let dir = dir.trim_end_matches('\0');
+        let dll = std::path::Path::new(dir).join("bin").join("winfsp-x64.dll");
+        let wide = to_wide_z(&dll.to_string_lossy());
+        if LoadLibraryW(wide.as_ptr()).is_null() {
+            return Err(format!(
+                "WinFsp 安装不完整：无法加载 {}。请重新安装 WinFsp",
+                dll.display()
+            ));
+        }
+        Ok(())
+    });
+    r.clone().map_err(|e| anyhow::anyhow!(e))
+}
+
 impl WinFspMountHandle {
     pub fn start(drive: &str, volume_label: &str, router: Arc<PocketFsRouter>) -> Result<Self> {
+        load_winfsp()?;
         let drive_w = to_wide_z(drive);
         let label_w = to_wide_z(volume_label);
         let cb = PocketFsCallbacks {

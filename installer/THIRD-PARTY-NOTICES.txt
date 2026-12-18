@@ -1,0 +1,23 @@
+﻿PocketFS 第三方组件说明 / Third-party notices
+================================================
+
+PocketFS 本身以 MIT 许可证发布，见 LICENSE.txt。
+安装包中还附带了以下第三方组件，它们各自遵循自己的许可证。
+
+WinFsp - Windows File System Proxy
+  Copyright (C) Bill Zissimopoulos
+  许可证：GPLv3，附带开源项目（FLOSS）例外条款
+  官网与源代码：https://winfsp.dev/  https://github.com/winfsp/winfsp
+  仅在电脑上没有安装 WinFsp 时，安装程序才会安装随附的原版、带签名的 WinFsp 安装包；
+  卸载 PocketFS 不会卸载 WinFsp。
+
+Android Debug Bridge (adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll)
+  Copyright (C) The Android Open Source Project
+  许可证：Apache License 2.0
+  来自 Android SDK Platform-Tools：https://developer.android.com/tools/releases/platform-tools
+  源代码：https://android.googlesource.com/platform/packages/modules/adb/
+
+PocketFS 的 Rust 依赖（eframe/egui、x25519-dalek、aes-gcm、clap 等）与 Android 依赖
+（AndroidX、Bouncy Castle、ZXing 等）均为 MIT、Apache-2.0 或 BSD 类许可证，
+完整清单见源码仓库中的 Cargo.lock 与 android/app/build.gradle.kts：
+https://github.com/yytw21/PocketFS

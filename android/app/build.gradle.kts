@@ -1,7 +1,19 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// Release signing comes from a file kept outside the repository:
+// $POCKETFS_SIGNING, or ~/.pocketfs-release/keystore.properties, with
+// storeFile / storePassword / keyAlias / keyPassword. Without it the release
+// APK is built unsigned.
+val signingProps = (System.getenv("POCKETFS_SIGNING")
+    ?: "${System.getProperty("user.home")}/.pocketfs-release/keystore.properties")
+    .let { file(it) }
+    .takeIf { it.exists() }
+    ?.let { f -> Properties().apply { f.inputStream().use { load(it) } } }
 
 android {
     namespace = "com.pocketfs.agent"
@@ -15,9 +27,21 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        if (signingProps != null) {
+            create("release") {
+                storeFile = file(signingProps.getProperty("storeFile"))
+                storePassword = signingProps.getProperty("storePassword")
+                keyAlias = signingProps.getProperty("keyAlias")
+                keyPassword = signingProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (signingProps != null) signingConfig = signingConfigs.getByName("release")
         }
     }
 

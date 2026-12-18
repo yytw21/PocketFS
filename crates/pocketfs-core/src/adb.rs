@@ -30,6 +30,13 @@ pub struct AdbDevice {
 pub const ADB_AGENT_BASE_PORT: u16 = 19700;
 
 pub fn find_adb() -> PathBuf {
+    // The Windows installer ships adb.exe next to the PocketFS executables.
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        let bundled = dir.join("adb.exe");
+        if bundled.exists() {
+            return bundled;
+        }
+    }
     let mut roots: Vec<PathBuf> = Vec::new();
     for var in ["ANDROID_SDK_ROOT", "ANDROID_HOME"] {
         if let Some(v) = std::env::var_os(var) {

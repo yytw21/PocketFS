@@ -10,3 +10,5 @@ android/.idea/
 *.apk
 *.keystore
 *.jks
+
+/dist/
