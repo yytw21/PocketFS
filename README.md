@@ -58,6 +58,12 @@
 
 ## 构建
 
+需要：
+
+- Windows 10/11 x64，安装 [WinFsp](https://winfsp.dev/rel/)，安装时勾选 **Developer** 组件。如果没有装在默认位置，用环境变量 `WINFSP_DIR` 指定安装目录。
+- Rust stable（MSVC 工具链）与 Visual Studio Build Tools。Windows SDK 可选：有它才能给 exe 嵌入图标。
+- JDK 17 与 Android SDK 34。在 `android/local.properties` 里写 `sdk.dir=...`，或设置 `ANDROID_HOME`。
+
 ```powershell
 # Android APK（已附带 Gradle Wrapper）
 cd android
@@ -88,6 +94,13 @@ cargo build --release
 
 # 图形界面
 .\target\release\pocketfs-gui.exe
+```
+
+手机端首次运行需要授予“所有文件访问权限”。在 ColorOS、MIUI 等系统上，还要放行后台运行（见“已知限制”）。
+
+```powershell
+# 格式感知预取的 A/B 基准测试（通过 ADB）
+.\target\release\pocketfs-host.exe bench-format --serial <设备序列号> --dir DCIM/Camera --video DCIM/Camera/xxx.mp4
 ```
 
 APK 的查找顺序：环境变量 `POCKETFS_APK` → 程序同目录下的 `pocketfs-agent.apk` → `android\app\build\outputs\apk\debug\app-debug.apk`。
@@ -134,3 +147,7 @@ APK 的查找顺序：环境变量 `POCKETFS_APK` → 程序同目录下的 `poc
   - App 在这些系统上会显示设置指引。电脑端连接时，如果手机没有响应，会提示可能是被冻结了。
   - ADB 模式不受影响：服务端以 shell 身份运行，不归应用冻结机制管。
 - 手机上其他也实现 EdgeLink 发现协议的 App（监听 UDP 27204）也会回复，会在电脑端多列出一条。
+
+## 许可证
+
+[MIT](LICENSE)

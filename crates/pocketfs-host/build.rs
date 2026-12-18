@@ -7,6 +7,13 @@ fn main() {
         env::var("WINFSP_DIR").unwrap_or_else(|_| r"C:\Program Files (x86)\WinFsp".to_string()),
     );
     let inc_dir = winfsp_dir.join("inc");
+    if !inc_dir.join("winfsp").join("winfsp.h").exists() {
+        panic!(
+            "WinFsp SDK not found at {}. Install WinFsp from https://winfsp.dev/rel/ with the \
+             \"Developer\" feature selected, or set WINFSP_DIR to its install folder.",
+            winfsp_dir.display()
+        );
+    }
     let lib_dir = winfsp_dir.join("lib");
     let bin_dir = winfsp_dir.join("bin");
 
@@ -34,12 +41,7 @@ fn main() {
         // Compile Windows icon resource into pocketfs-gui.exe & pocketfs-host.exe
         println!("cargo:rerun-if-changed=native/pocketfs.rc");
         println!("cargo:rerun-if-changed=../../assets/pocketfs.ico");
-        let rc_candidates = [
-            r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\rc.exe",
-            r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\rc.exe",
-            r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.19041.0\x64\rc.exe",
-        ];
-        if let Some(rc_exe) = rc_candidates.iter().find(|p| PathBuf::from(p).exists()) {
+        if let Some(rc_exe) = find_rc_exe() {
             let res_path = out_path.join("pocketfs.res");
             let status = std::process::Command::new(rc_exe)
                 .arg("/nologo")
@@ -54,4 +56,28 @@ fn main() {
             }
         }
     }
+}
+
+/// Finds rc.exe: the RC env var, then the newest Windows 10/11 SDK. Without it the build
+/// still succeeds, only the executables have no icon.
+fn find_rc_exe() -> Option<PathBuf> {
+    println!("cargo:rerun-if-env-changed=RC");
+    if let Ok(rc) = env::var("RC") {
+        return Some(PathBuf::from(rc));
+    }
+    let kits = PathBuf::from(
+        env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string()),
+    )
+    .join(r"Windows Kits\10\bin");
+    let mut versions: Vec<PathBuf> = fs::read_dir(&kits)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.join(r"x64\rc.exe").exists())
+        .collect();
+    versions.sort();
+    let rc = versions.pop().map(|v| v.join(r"x64\rc.exe"));
+    if rc.is_none() {
+        println!("cargo:warning=rc.exe not found (install the Windows SDK); building without an icon");
+    }
+    rc
 }
