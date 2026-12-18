@@ -4,6 +4,7 @@ pub mod client;
 pub mod edgelink;
 pub mod lan;
 pub mod protocol;
+pub mod format_hint;
 pub mod secure;
 
 pub use cache::{CacheStats, CachedRemoteFs};

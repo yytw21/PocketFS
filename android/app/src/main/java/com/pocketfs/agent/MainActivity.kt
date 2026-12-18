@@ -555,7 +555,7 @@ class MainActivity : AppCompatActivity() {
 
         // 2. 当前已连接的电脑（每次连接都需双端输入一次性验证码）
         contentContainer.addView(TextView(this).apply {
-            text = "当前已连接的电脑 (${connected.size})"
+            text = "已验证的电脑（在线 ${connected.count { it.online }} / 共 ${connected.size}）"
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#6B7280"))
@@ -581,7 +581,11 @@ class MainActivity : AppCompatActivity() {
                 if (idx > 0) pcCard.addView(hairlineDivider())
                 pcCard.addView(
                     buildMenuRow(
-                        label = "${pc.peerName} (${pc.peerIp}) · 点击断开",
+                        label = if (pc.online) {
+                            "${pc.peerName} (${pc.peerIp}) · 在线 · 点击断开"
+                        } else {
+                            "${pc.peerName} (${pc.peerIp}) · 已断线（10 分钟内可自动恢复）· 点击移除"
+                        },
                         drawable = PocketIcons.badgeIcon(this, PocketIcons.Kind.LOGO, "#059669", 30),
                         onClick = {
                             edgeLink.sessions.revoke(pc.sessionId)
@@ -922,7 +926,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         EdgeLinkHolder.get(this).sessions.listeners.add(sessionListener)
-        refreshStatus(null)
+        // Sessions may have changed while paused (e.g. under the verification popup).
+        sessionListener()
     }
 
     override fun onPause() {
@@ -1248,7 +1253,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             true
         }
-        val connectedCount = EdgeLinkHolder.get(this).sessions.list().size
+        val connectedCount = EdgeLinkHolder.get(this).sessions.list().count { it.online }
         statusView.text = buildString {
             append("${Build.MODEL} · 无线挂载 :19600 运行中 · 已连接电脑 $connectedCount 台 · ")
             append(if (hasAllFiles) "文件权限已开启" else "请点击右上角「授权」")

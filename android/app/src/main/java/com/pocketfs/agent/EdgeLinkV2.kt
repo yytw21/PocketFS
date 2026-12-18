@@ -35,6 +35,12 @@ class PcSession(
     @Volatile
     var lastUsedMs: Long = createdAtMs
     val sockets: MutableSet<Socket> = CopyOnWriteArraySet()
+
+    /** When the last connection of this session closed (or creation time). */
+    @Volatile
+    var offlineSinceMs: Long = createdAtMs
+
+    val online: Boolean get() = sockets.isNotEmpty()
 }
 
 /**
@@ -48,7 +54,32 @@ class SessionRegistry {
     companion object {
         const val MAX_SESSIONS = 8
         const val IDLE_EXPIRY_MS = 12L * 60 * 60 * 1000
+
+        /**
+         * A session with no connection at all is only useful for the PC's automatic
+         * reconnect after a network blip, which happens within seconds. The PC keeps the
+         * key in memory only, so after it exits the session can never be used again.
+         */
+        const val OFFLINE_EXPIRY_MS = 10L * 60 * 1000
     }
+
+    fun attach(s: PcSession, socket: Socket) {
+        s.sockets.add(socket)
+        notifyChanged()
+    }
+
+    fun detach(s: PcSession, socket: Socket): Boolean {
+        if (!s.sockets.remove(socket)) return false
+        if (s.sockets.isEmpty()) s.offlineSinceMs = System.currentTimeMillis()
+        notifyChanged()
+        return true
+    }
+
+    private fun expired(s: PcSession, now: Long): Boolean =
+        s.sessionId != "adb" && (
+            now - s.lastUsedMs > IDLE_EXPIRY_MS ||
+                (!s.online && now - s.offlineSinceMs > OFFLINE_EXPIRY_MS)
+            )
 
     fun create(key: ByteArray, peerName: String, peerInfo: String, peerIp: String): PcSession {
         expire()
@@ -69,14 +100,17 @@ class SessionRegistry {
 
     fun get(sid: String): PcSession? {
         val s = sessions[sid] ?: return null
-        if (s.sessionId != "adb" && System.currentTimeMillis() - s.lastUsedMs > IDLE_EXPIRY_MS) {
+        if (expired(s, System.currentTimeMillis())) {
             revoke(sid)
             return null
         }
         return s
     }
 
-    fun list(): List<PcSession> = sessions.values.filter { it.sessionId != "adb" }.sortedBy { it.createdAtMs }
+    fun list(): List<PcSession> {
+        expire()
+        return sessions.values.filter { it.sessionId != "adb" }.sortedBy { it.createdAtMs }
+    }
 
     fun revoke(sid: String) {
         val s = sessions.remove(sid) ?: return
@@ -96,7 +130,7 @@ class SessionRegistry {
     private fun expire() {
         val now = System.currentTimeMillis()
         for (s in sessions.values) {
-            if (s.sessionId != "adb" && now - s.lastUsedMs > IDLE_EXPIRY_MS) revoke(s.sessionId)
+            if (expired(s, now)) revoke(s.sessionId)
         }
     }
 

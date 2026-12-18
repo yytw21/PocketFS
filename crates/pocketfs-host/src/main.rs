@@ -1,3 +1,4 @@
+mod bench_format;
 mod gui;
 mod winfsp_fs;
 
@@ -82,6 +83,29 @@ enum Commands {
         /// Write benchmark size in MiB (default 16)
         #[arg(long, default_value_t = 16)]
         write_mb: usize,
+    },
+    /// A/B benchmark of format-aware prefetch (image-folder heads + MP4 moov index)
+    BenchFormat {
+        #[arg(short, long)]
+        serial: Option<String>,
+        #[arg(long)]
+        peer: Option<SocketAddr>,
+        #[arg(long)]
+        apk: Option<PathBuf>,
+        /// Phone folder with photos/videos
+        #[arg(long, default_value = "DCIM/Camera")]
+        dir: String,
+        /// How many images to open
+        #[arg(long, default_value_t = 40)]
+        images: usize,
+        /// Bytes read from each image head, in KiB
+        #[arg(long, default_value_t = 64)]
+        head_kb: usize,
+        /// Video to open (default: largest MP4/MOV in --dir)
+        #[arg(long)]
+        video: Option<String>,
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
     },
 }
 
@@ -354,6 +378,25 @@ fn main() -> Result<()> {
                 std::thread::spawn(move || st_bg.scan_and_connect());
             }
             gui::run_gui(state)?;
+        }
+        Commands::BenchFormat { serial, peer, apk, dir, images, head_kb, video, rounds } => {
+            let apk_path = apk.unwrap_or_else(default_apk_path);
+            let (_guards, mounts) = connect_devices(
+                &adb,
+                serial.as_deref(),
+                peer,
+                peer.is_none() && serial.is_none(),
+                "/sdcard",
+                &apk_path,
+                &CacheConfig::default(),
+                6,
+            )?;
+            let mount = mounts.first().context("No device connected for bench")?;
+            eprintln!("设备: {} ({})", mount.device.model, mount.device.serial);
+            bench_format::run(
+                Arc::clone(mount.fs.client()),
+                bench_format::Options { dir, images, head_kb, video, rounds: rounds.max(1) },
+            )?;
         }
         Commands::Bench {
             serial,

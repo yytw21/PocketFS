@@ -308,7 +308,7 @@ class PocketFsServer(
                     switchToSecure?.let { (c2s, s2c) ->
                         st.rx = CipherState(c2s)
                         st.tx = CipherState(s2c)
-                        st.session!!.sockets.add(s)
+                        sessions.attach(st.session!!, s)
                         s.soTimeout = IDLE_TIMEOUT_MS
                         onActiveConnectionsChanged?.invoke(activeAuthed.incrementAndGet())
                     }
@@ -326,7 +326,7 @@ class PocketFsServer(
             closeCachedRaf()
             st.hs?.pending?.let { HandshakeRegistry.finish(it) }
             st.session?.let { sess ->
-                if (sess.sockets.remove(socket)) {
+                if (sessions.detach(sess, socket)) {
                     onActiveConnectionsChanged?.invoke(activeAuthed.decrementAndGet())
                 }
             }
@@ -704,7 +704,14 @@ class PocketFsServer(
                     if (!dst.delete()) return Protocol.STATUS_EACCES to ByteArray(0)
                 }
                 dst.parentFile?.mkdirs()
-                if (!src.renameTo(dst)) return Protocol.STATUS_EIO to ByteArray(0)
+                if (!src.renameTo(dst)) {
+                    // Android's FUSE layer refuses to rename a directory as a whole when the
+                    // MediaStore has no rows for some of its files (e.g. ones we committed via
+                    // a hidden .pending_ name). Moving the entries one by one is allowed.
+                    if (!src.isDirectory || !moveDirectoryByEntries(src, dst)) {
+                        return Protocol.STATUS_EIO to ByteArray(0)
+                    }
+                }
                 Protocol.STATUS_OK to ByteArray(0)
             }
 
@@ -846,6 +853,47 @@ class PocketFsServer(
         } else {
             normal
         }
+    }
+
+    /**
+     * Moves [src] to [dst] entry by entry. On failure every entry already moved is moved
+     * back, so the caller sees either the whole directory moved or nothing changed.
+     */
+    private fun moveDirectoryByEntries(src: File, dst: File): Boolean {
+        val moved = ArrayList<Pair<File, File>>()
+        val createdDirs = ArrayList<File>()
+        val removedDirs = ArrayList<File>()
+
+        fun moveTree(from: File, to: File): Boolean {
+            if (!to.isDirectory) {
+                if (!to.mkdir()) return false
+                createdDirs.add(to)
+            }
+            for (child in from.listFiles() ?: return false) {
+                val target = File(to, child.name)
+                if (target.exists()) return false
+                if (child.renameTo(target)) {
+                    moved.add(child to target)
+                } else if (child.isDirectory) {
+                    if (!moveTree(child, target)) return false
+                } else {
+                    return false
+                }
+            }
+            if (!from.delete()) return false
+            removedDirs.add(from)
+            return true
+        }
+
+        if (moveTree(src, dst)) return true
+        Log.w(TAG, "directory move ${src.path} -> ${dst.path} failed, rolling back")
+        for (d in removedDirs.asReversed()) d.mkdirs()
+        for ((from, to) in moved.asReversed()) {
+            from.parentFile?.mkdirs()
+            if (!to.renameTo(from)) Log.e(TAG, "rollback failed for ${to.path}")
+        }
+        for (d in createdDirs.asReversed()) d.delete()
+        return false
     }
 
     private fun scanAndPinMediaStore(file: File, nowMs: Long) {
