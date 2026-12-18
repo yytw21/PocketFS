@@ -1,5 +1,6 @@
 mod bench_format;
 mod gui;
+mod transfer;
 mod winfsp_fs;
 
 use anyhow::{bail, Context, Result};
@@ -374,6 +375,14 @@ fn main() -> Result<()> {
                 pool,
             )?;
 
+            // Also receive phone -> PC sends while mounted from CLI
+            let transfer_hub = transfer::TransferHub::new(true, false);
+            let dev_list: Vec<(String, String, Arc<CachedRemoteFs>)> = mounts
+                .iter()
+                .map(|m| (m.device.display_name.clone(), m.device.model.clone(), Arc::clone(&m.fs)))
+                .collect();
+            transfer_hub.sync_devices(&dev_list);
+
             // Always organize as Z:\<DeviceName>\ so video editor export paths stay fixed
             let router = Arc::new(PocketFsRouter::new(mounts, false));
             let mount_handle = WinFspMountHandle::start(&drive, "PocketFS", router)?;
@@ -387,6 +396,7 @@ fn main() -> Result<()> {
             while running.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(200));
             }
+            transfer_hub.shutdown();
             drop(mount_handle);
             drop(guards);
         }
@@ -409,7 +419,7 @@ fn main() -> Result<()> {
                     &CacheConfig::default(),
                     6,
                 )?;
-                *state.devices.lock() = mounts
+                let dev_list: Vec<(String, String, Arc<CachedRemoteFs>)> = mounts
                     .iter()
                     .map(|m| {
                         (
@@ -419,6 +429,8 @@ fn main() -> Result<()> {
                         )
                     })
                     .collect();
+                state.transfer.sync_devices(&dev_list);
+                *state.devices.lock() = dev_list;
                 *state.guards.lock() = guards;
                 state.mount_now();
             } else {

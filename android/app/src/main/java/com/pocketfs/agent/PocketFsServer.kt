@@ -6,6 +6,7 @@ import android.media.MediaScannerConnection
 import android.os.Build
 import android.util.Log
 import android.provider.MediaStore
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -285,8 +286,19 @@ class PocketFsServer(
                             }
                         } else {
                             st.session?.lastUsedMs = System.currentTimeMillis()
+                            val sess = st.session!!
                             if (op == Protocol.OP_PING) {
                                 Protocol.STATUS_OK to "PONG:$deviceLabel".toByteArray(StandardCharsets.UTF_8)
+                            } else if (op == Protocol.OP_EVENT_WAIT) {
+                                handleEventWait(sess, payload)
+                            } else if (op == Protocol.OP_EVENT_ACK) {
+                                handleEventAck(sess, payload)
+                            } else if (op == Protocol.OP_INBOX_INFO) {
+                                val dir = InboxSettings.dir(context)
+                                Protocol.STATUS_OK to JSONObject().put("dir", dir).toString()
+                                    .toByteArray(StandardCharsets.UTF_8)
+                            } else if (op == Protocol.OP_INBOX_DONE) {
+                                handleInboxDone(sess, payload)
                             } else {
                                 dispatch(op, payload, { path ->
                                     if (cachedPath == path && cachedRaf != null) {
@@ -477,6 +489,42 @@ class PocketFsServer(
         }
         st.session = session
         return Protocol.STATUS_OK to SecureSession.resumeMac(session.key, "server", sid, cn, sn)
+    }
+
+    private fun handleEventWait(sess: PcSession, payload: ByteArray): Pair<Byte, ByteArray> {
+        val waitMs = if (payload.size >= 4) {
+            ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).int.toLong()
+        } else {
+            0L
+        }
+        val job = sess.outbox.next(waitMs) ?: return Protocol.STATUS_OK to ByteArray(0)
+        return Protocol.STATUS_OK to job.json.toByteArray(StandardCharsets.UTF_8)
+    }
+
+    private fun handleEventAck(sess: PcSession, payload: ByteArray): Pair<Byte, ByteArray> {
+        val o = JSONObject(String(payload, StandardCharsets.UTF_8))
+        sess.outbox.ack(
+            o.getString("id"),
+            AckResult(o.optBoolean("ok"), o.optString("dir"), o.optString("error"))
+        )
+        return Protocol.STATUS_OK to ByteArray(0)
+    }
+
+    /** The PC wrote files into the inbox: index media and tell the user. */
+    private fun handleInboxDone(sess: PcSession, payload: ByteArray): Pair<Byte, ByteArray> {
+        val o = JSONObject(String(payload, StandardCharsets.UTF_8))
+        val arr = o.optJSONArray("files") ?: return Protocol.STATUS_EINVAL to ByteArray(0)
+        val files = ArrayList<File>()
+        for (i in 0 until arr.length()) {
+            val f = resolvePath(arr.getString(i)) ?: continue
+            if (f.isFile) files.add(f)
+        }
+        val ctx = context
+        if (ctx != null && files.isNotEmpty()) {
+            MediaScannerConnection.scanFile(ctx, files.map { it.absolutePath }.toTypedArray(), null, null)
+            TransferNotify.received(ctx, sanitizeLabel(o.optString("from", sess.peerName), 48), files)
+        }
+        return Protocol.STATUS_OK to ByteArray(0)
     }
 
     private fun sanitizeLabel(s: String, max: Int): String =

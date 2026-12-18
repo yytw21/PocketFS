@@ -286,7 +286,10 @@ pub struct PocketFsClient {
 
 /// Ops that may be blindly re-sent: repeating them gives the same end state.
 fn is_idempotent(op: Op) -> bool {
-    !matches!(op, Op::Create | Op::Delete | Op::Rename | Op::CommitClose)
+    !matches!(
+        op,
+        Op::Create | Op::Delete | Op::Rename | Op::CommitClose | Op::InboxDone
+    )
 }
 
 impl PocketFsClient {
@@ -597,5 +600,34 @@ impl PocketFsClient {
         push_str(&mut payload, path)?;
         payload.extend_from_slice(&max_dim.to_le_bytes());
         self.rpc(Op::Thumb, &payload)
+    }
+
+    /// Long-poll for a phone-to-PC send batch. `wait_ms` is clamped to 12000ms on the phone.
+    /// Returns `Ok(None)` when the poll times out with no pending job.
+    pub fn wait_event(&self, wait_ms: u32) -> Result<Option<String>, FsError> {
+        let payload = wait_ms.min(12_000).to_le_bytes();
+        let resp = self.rpc(Op::EventWait, &payload)?;
+        if resp.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&resp).into_owned()))
+    }
+
+    /// Acknowledge a phone-to-PC send batch with a JSON payload `{id, ok, dir, error}`.
+    pub fn ack_event(&self, json: &str) -> Result<(), FsError> {
+        self.rpc(Op::EventAck, json.as_bytes())?;
+        Ok(())
+    }
+
+    /// Query the phone's receive directory (JSON `{"dir": "..."}`).
+    pub fn inbox_info(&self) -> Result<String, FsError> {
+        let resp = self.rpc(Op::InboxInfo, &[])?;
+        Ok(String::from_utf8_lossy(&resp).into_owned())
+    }
+
+    /// Notify the phone that PC->phone files have finished writing (JSON `{from, files:[...]}`).
+    pub fn inbox_done(&self, json: &str) -> Result<(), FsError> {
+        self.rpc(Op::InboxDone, json.as_bytes())?;
+        Ok(())
     }
 }

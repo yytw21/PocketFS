@@ -1,3 +1,4 @@
+use crate::transfer::{TransferDir, TransferHub};
 use crate::winfsp_fs::{DeviceMount, PocketFsRouter, WinFspMountHandle};
 use anyhow::Result;
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, TextureHandle, Vec2};
@@ -73,6 +74,7 @@ pub struct GuiState {
     pub mount_handle: Mutex<Option<WinFspMountHandle>>,
     pub router: Mutex<Option<Arc<PocketFsRouter>>>,
     pub guards: Mutex<Vec<DeviceAgentGuard>>,
+    pub transfer: Arc<TransferHub>,
     pub should_quit: AtomicBool,
     pub scanning: AtomicBool,
     pub last_error: Mutex<String>,
@@ -91,6 +93,7 @@ impl GuiState {
             mount_handle: Mutex::new(None),
             router: Mutex::new(None),
             guards: Mutex::new(Vec::new()),
+            transfer: TransferHub::new(true, true),
             should_quit: AtomicBool::new(false),
             scanning: AtomicBool::new(false),
             last_error: Mutex::new(String::new()),
@@ -169,6 +172,7 @@ impl GuiState {
             }
         }
 
+        self.transfer.sync_devices(&new_devs);
         *self.devices.lock() = new_devs;
         *self.guards.lock() = new_guards;
 
@@ -425,7 +429,8 @@ pub fn run_gui(state: Arc<GuiState>) -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"));
 
-    // Clean up WinFsp mount & ADB guards AFTER window closes so exit is instantaneous
+    // Clean up WinFsp mount, transfer receivers/SendTo shortcuts & ADB guards AFTER window closes
+    cleanup_state.transfer.shutdown();
     let old_mh = cleanup_state.mount_handle.lock().take();
     drop(old_mh);
     let old_guards = std::mem::take(&mut *cleanup_state.guards.lock());
@@ -1365,6 +1370,118 @@ impl PocketFsApp {
                             ui.label(RichText::new(format!("{} ({}) · {}", p.name, p.addr.ip(), p.channel)).size(12.5).color(Color32::from_rgb(31, 41, 55)));
                             if !connected && ui.button("连接（双端验证）").clicked() {
                                 self.state.start_pairing(p.clone());
+                            }
+                        });
+                    }
+                }
+            });
+
+        ui.add_space(12.0);
+
+        // 3. One-click Phone <-> PC Transfer Card
+        egui::Frame::NONE
+            .fill(Color32::WHITE)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(229, 231, 235)))
+            .corner_radius(16)
+            .inner_margin(14)
+            .show(ui, |ui| {
+                let settings = self.state.transfer.settings();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("一键互传 · 手机 ⇄ 电脑")
+                            .size(14.5)
+                            .strong()
+                            .color(Color32::from_rgb(17, 24, 39)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let sel = self.state.devices.lock().get(self.selected_dev).cloned();
+                        let can_send = sel.is_some();
+                        let send_btn = egui::Button::new(
+                            RichText::new("发送文件到手机").color(if can_send {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(156, 163, 175)
+                            }),
+                        )
+                        .corner_radius(10)
+                        .fill(if can_send {
+                            Color32::from_rgb(37, 99, 235)
+                        } else {
+                            Color32::from_rgb(243, 244, 246)
+                        });
+                        if ui.add_enabled(can_send, send_btn).clicked() {
+                            if let Some((_, model, fs)) = sel {
+                                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                                    let hub = Arc::clone(&self.state.transfer);
+                                    let err_slot = Arc::clone(&self.state);
+                                    std::thread::spawn(move || {
+                                        if let Err(e) = hub.send_files_to_device(&model, &fs, &files) {
+                                            *err_slot.last_error.lock() = format!("发送到 {model} 失败: {e}");
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("手机发来的文件保存到: {}", settings.receive_dir.display()))
+                            .size(12.0)
+                            .color(Color32::from_rgb(75, 85, 99)),
+                    );
+                    if ui.small_button("更改目录").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_directory(&settings.receive_dir)
+                            .pick_folder()
+                        {
+                            self.state.transfer.set_receive_dir(dir);
+                        }
+                    }
+                    if ui.small_button("打开目录").clicked() {
+                        let _ = shell_open(&settings.receive_dir.to_string_lossy());
+                    }
+                });
+
+                let mut open_after = settings.open_after_receive;
+                if ui
+                    .checkbox(&mut open_after, RichText::new("收到文件后自动在资源管理器中定位").size(12.0))
+                    .changed()
+                {
+                    self.state.transfer.set_open_after_receive(open_after);
+                }
+                ui.label(
+                    RichText::new("提示：手机相册点「分享」可直接选本电脑；电脑文件右键「发送到 → PocketFS - 手机名」即可发到手机。")
+                        .size(11.5)
+                        .color(Color32::from_rgb(107, 114, 128)),
+                );
+
+                let records = self.state.transfer.records();
+                if !records.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("最近收发记录").size(12.0).strong().color(Color32::from_rgb(75, 85, 99)));
+                    for rec in records.iter().take(5) {
+                        ui.horizontal(|ui| {
+                            let (arrow, col) = match (rec.dir, rec.ok) {
+                                (_, false) => ("✕", Color32::from_rgb(220, 38, 38)),
+                                (TransferDir::PhoneToPc, true) => ("←", Color32::from_rgb(22, 163, 74)),
+                                (TransferDir::PcToPhone, true) => ("→", Color32::from_rgb(37, 99, 235)),
+                            };
+                            ui.label(RichText::new(arrow).strong().color(col).size(12.0));
+                            ui.label(
+                                RichText::new(format!("{} · {}", rec.peer, rec.summary))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(31, 41, 55)),
+                            );
+                            if let Some(ref saved) = rec.saved_path {
+                                if ui.small_button("打开").clicked() {
+                                    let _ = shell_open(&saved.to_string_lossy());
+                                }
+                            }
+                            if let Some(ref err) = rec.error {
+                                ui.label(RichText::new(err).size(11.0).color(Color32::from_rgb(220, 38, 38)));
                             }
                         });
                     }

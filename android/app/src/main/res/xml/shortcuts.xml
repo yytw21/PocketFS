@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Direct-share targets: each connected PC is published as a sharing shortcut
+     with this category (see ShareTargets.kt). -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target android:targetClass="com.pocketfs.agent.ShareReceiverActivity">
+        <data android:mimeType="*/*" />
+        <category android:name="com.pocketfs.agent.category.SEND_TO_PC" />
+    </share-target>
+</shortcuts>

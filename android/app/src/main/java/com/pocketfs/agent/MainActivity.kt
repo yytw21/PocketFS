@@ -248,6 +248,7 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(82) }
         }
         val dockActions = listOf(
+            "电脑" to { sendSelectedToPc() },
             "快传" to { handleSecurePeerSend() },
             "热点码" to { handleHotspotQrShare() },
             "直传" to { handleNfcWifiShare() },
@@ -610,6 +611,16 @@ class MainActivity : AppCompatActivity() {
             background = roundBg("#FFFFFF", 18, "#E5E7EB")
         }
         val modes = listOf(
+            Triple("发送到已连接的电脑", PocketIcons.Kind.LOGO to "#2563EB") {
+                if (selectedFiles.isEmpty()) {
+                    Toast.makeText(this, "请先在「浏览」中勾选要发送的文件；也可以在相册里分享时直接选电脑", Toast.LENGTH_LONG).show()
+                } else {
+                    sendSelectedToPc()
+                }
+            },
+            Triple("电脑发来的文件保存到：${InboxSettings.dir(this)}", PocketIcons.Kind.DOWNLOAD to "#059669") {
+                showInboxDirDialog()
+            },
             Triple("临时热点二维码直连", PocketIcons.Kind.IMAGE to "#2563EB") {
                 if (selectedFiles.isEmpty()) {
                     Toast.makeText(this, "请先在「浏览」中勾选要分享的文件", Toast.LENGTH_SHORT).show()
@@ -1119,6 +1130,46 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    /** Sends the files ticked in the browser to a connected PC (same flow as the share sheet). */
+    private fun sendSelectedToPc() {
+        val files = selectedFiles.filter { it.isFile }
+        if (files.isEmpty()) {
+            Toast.makeText(this, "请先勾选要发送的文件（不支持文件夹）", Toast.LENGTH_SHORT).show()
+            return
+        }
+        startActivity(
+            Intent(this, ShareReceiverActivity::class.java)
+                .putStringArrayListExtra(ShareReceiverActivity.EXTRA_PATHS, ArrayList(files.map { it.absolutePath }))
+        )
+    }
+
+    private fun showInboxDirDialog() {
+        val choices = arrayOf("Download", "Download/PocketFS", "Pictures/PocketFS", "DCIM/PocketFS", "自定义...")
+        AlertDialog.Builder(this)
+            .setTitle("电脑发来的文件保存到（当前：${InboxSettings.dir(this)}）")
+            .setItems(choices) { _, which ->
+                if (which < choices.size - 1) {
+                    InboxSettings.set(this, choices[which])
+                    sessionListener()
+                } else {
+                    val input = EditText(this).apply {
+                        setText(InboxSettings.dir(this@MainActivity))
+                        hint = "相对于内部存储，例如 Documents/来自电脑"
+                    }
+                    AlertDialog.Builder(this)
+                        .setTitle("自定义保存位置")
+                        .setView(input)
+                        .setPositiveButton("保存") { _, _ ->
+                            InboxSettings.set(this, input.text.toString())
+                            sessionListener()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+            }
+            .show()
     }
 
     private fun handleHotspotQrShare() {

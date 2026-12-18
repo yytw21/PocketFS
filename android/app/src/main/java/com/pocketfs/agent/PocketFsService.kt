@@ -66,6 +66,13 @@ class PocketFsService : Service() {
             )
         }
         edgeLink.startDiscovery(19600)
+        if (shareTargetsListener == null) {
+            val app = applicationContext
+            val l: () -> Unit = { ShareTargets.update(app, edgeLink.sessions) }
+            shareTargetsListener = l
+            edgeLink.sessions.listeners.add(l)
+            l()
+        }
 
         if (server == null) {
             val root = Environment.getExternalStorageDirectory()
@@ -138,11 +145,17 @@ class PocketFsService : Service() {
         wifiLock = null
     }
 
+    /** Keeps the share sheet's "send to PC" icons in step with the connected PCs. */
+    private var shareTargetsListener: (() -> Unit)? = null
+
     override fun onDestroy() {
+        shareTargetsListener?.let { EdgeLinkHolder.get(this).sessions.listeners.remove(it) }
+        shareTargetsListener = null
         server?.stop()
         server = null
         EdgeLinkHolder.get(this).stopDiscovery()
         EdgeLinkHolder.get(this).sessions.revokeAll()
+        ShareTargets.update(applicationContext, EdgeLinkHolder.get(this).sessions)
         HandshakeRegistry.onNewRequest = null
         releaseLocks()
         super.onDestroy()

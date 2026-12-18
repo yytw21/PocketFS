@@ -33,6 +33,10 @@ pub enum Op {
     ResumeProof = 0x24,
     /// Handshake progress poll: 0 = waiting, 1 = phone user confirmed; EACCES = rejected.
     HsStatus = 0x25,
+    EventWait = 0x30,
+    EventAck = 0x31,
+    InboxInfo = 0x32,
+    InboxDone = 0x33,
 }
 
 /// Largest encrypted record: 13-byte header + payload + 16-byte GCM tag.

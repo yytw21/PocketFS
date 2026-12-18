@@ -29,6 +29,16 @@ object Protocol {
     /** PC polls while its user types the code: 0 waiting, 1 phone confirmed; EACCES = rejected. */
     const val OP_HS_STATUS: Byte = 0x25
 
+    // File transfer between the phone and a verified PC (authenticated sessions only).
+    /** PC long-polls (u32 wait ms): returns the JSON of a pending phone-to-PC send, or empty. */
+    const val OP_EVENT_WAIT: Byte = 0x30
+    /** PC reports the outcome of a send: JSON {id, ok, dir, error}. */
+    const val OP_EVENT_ACK: Byte = 0x31
+    /** Where files sent from the PC go: JSON {dir}. */
+    const val OP_INBOX_INFO: Byte = 0x32
+    /** PC finished writing files into the inbox: JSON {from, files}; the phone notifies the user. */
+    const val OP_INBOX_DONE: Byte = 0x33
+
     const val STATUS_OK: Byte = 0x00
     const val STATUS_ENOENT: Byte = 0x01
     const val STATUS_EACCES: Byte = 0x02

@@ -41,6 +41,9 @@ class PcSession(
     var offlineSinceMs: Long = createdAtMs
 
     val online: Boolean get() = sockets.isNotEmpty()
+
+    /** Phone-to-PC sends waiting for this PC to fetch and acknowledge them. */
+    val outbox = OutboxQueue()
 }
 
 /**
@@ -121,6 +124,7 @@ class SessionRegistry {
 
     fun revoke(sid: String) {
         val s = sessions.remove(sid) ?: return
+        s.outbox.failAll("电脑已断开连接")
         for (sock in s.sockets) {
             try {
                 sock.close()

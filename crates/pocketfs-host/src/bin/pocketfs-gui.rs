@@ -2,6 +2,8 @@
 
 #[path = "../gui.rs"]
 mod gui;
+#[path = "../transfer.rs"]
+mod transfer;
 #[path = "../winfsp_fs.rs"]
 mod winfsp_fs;
 
@@ -29,6 +31,23 @@ fn find_apk() -> PathBuf {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(idx) = args.iter().position(|a| a == "--send-to") {
+        if let Some(device) = args.get(idx + 1) {
+            let files: Vec<String> = args
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != idx && *i != idx + 1)
+                .map(|(_, v)| v.clone())
+                .collect();
+            if let Err(e) = transfer::run_send_to_client(device, &files) {
+                transfer::show_error_box("PocketFS 发送失败", &e.to_string());
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
+
     let state = GuiState::new("Z:".to_string(), find_apk());
 
     // Scan & mount in background so the GUI window opens instantaneously
