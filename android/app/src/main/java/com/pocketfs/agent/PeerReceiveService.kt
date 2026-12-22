@@ -85,7 +85,7 @@ class PeerReceiveService : Service() {
             pool.execute { runUdpDiscoveryResponder() }
             pool.execute { runTcpOfferListener() }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

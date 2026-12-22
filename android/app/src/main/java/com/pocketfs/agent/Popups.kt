@@ -31,13 +31,23 @@ object Popups {
     @Volatile
     private var foregroundRef: WeakReference<Activity>? = null
 
+    @Volatile
+    var onForegroundChanged: ((Boolean) -> Unit)? = null
+
+    fun hasForegroundActivity(): Boolean {
+        val fg = foregroundRef?.get()
+        return fg != null && !fg.isFinishing && !fg.isDestroyed
+    }
+
     fun setForeground(activity: Activity) {
         foregroundRef = WeakReference(activity)
+        onForegroundChanged?.invoke(true)
     }
 
     fun clearForeground(activity: Activity) {
         if (foregroundRef?.get() === activity) {
             foregroundRef = null
+            onForegroundChanged?.invoke(false)
         }
     }
 

@@ -32,9 +32,24 @@ class PocketFsService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeConnections = 0
+    private val idleShutdownRunnable = Runnable {
+        if (activeConnections <= 0 &&
+            HandshakeRegistry.active() == null &&
+            !Popups.hasForegroundActivity()
+        ) {
+            stopService(Intent(this, PeerReceiveService::class.java))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            stopSelf()
+        }
+    }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        ensureNotificationChannel()
+    private fun buildServiceNotification(connectedCount: Int): Notification {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
@@ -44,22 +59,45 @@ class PocketFsService : Service() {
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-        val notification = Notification.Builder(this, CHANNEL_ID)
+        val text = if (connectedCount > 0) {
+            "已连接 $connectedCount 台电脑 · 保持连接中"
+        } else {
+            "等待电脑连接 · 后台无连接 5 分钟自动关闭省电"
+        }
+        return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("PocketFS 无线挂载服务运行中")
-            .setContentText("电脑连接需双端输入一次性验证码确认 · 端口 :19600")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(pi)
             .build()
-        startForeground(Popups.NOTIF_FS_SERVICE, notification)
+    }
+
+    private fun refreshIdleTimer() {
+        mainHandler.removeCallbacks(idleShutdownRunnable)
+        if (activeConnections <= 0 &&
+            HandshakeRegistry.active() == null &&
+            !Popups.hasForegroundActivity()
+        ) {
+            mainHandler.postDelayed(idleShutdownRunnable, IDLE_SHUTDOWN_MS)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureNotificationChannel()
+        startForeground(Popups.NOTIF_FS_SERVICE, buildServiceNotification(activeConnections))
+
+        Popups.onForegroundChanged = { _ ->
+            mainHandler.post { refreshIdleTimer() }
+        }
 
         val edgeLink = EdgeLinkHolder.get(this)
         HandshakeRegistry.onNewRequest = { req ->
-            val intent = Intent(this, PairVerifyActivity::class.java)
+            mainHandler.post { refreshIdleTimer() }
+            val pairIntent = Intent(this, PairVerifyActivity::class.java)
                 .putExtra(PairVerifyActivity.EXTRA_ID, req.id)
             Popups.show(
                 this,
-                intent,
+                pairIntent,
                 Popups.NOTIF_PAIR_REQUEST,
                 "电脑「${req.peerName}」请求连接",
                 "来自 ${req.peerIp}，点击查看并输入双端验证码"
@@ -93,14 +131,22 @@ class PocketFsService : Service() {
                         ).show()
                     }
                 }
-                // Hold wake/Wi-Fi locks only while a PC is actually connected.
+                // Hold wake/Wi-Fi locks only while a PC is actually connected;
+                // auto-stop background services after 5 minutes with no PC connected.
                 srv.onActiveConnectionsChanged = { count ->
-                    mainHandler.post { if (count > 0) acquireLocks() else releaseLocks() }
+                    mainHandler.post {
+                        activeConnections = count
+                        if (count > 0) acquireLocks() else releaseLocks()
+                        getSystemService(NotificationManager::class.java)
+                            .notify(Popups.NOTIF_FS_SERVICE, buildServiceNotification(count))
+                        refreshIdleTimer()
+                    }
                 }
                 srv.start()
             }
         }
-        return START_STICKY
+        refreshIdleTimer()
+        return START_NOT_STICKY
     }
 
     private fun acquireLocks() {
@@ -149,6 +195,8 @@ class PocketFsService : Service() {
     private var shareTargetsListener: (() -> Unit)? = null
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(idleShutdownRunnable)
+        Popups.onForegroundChanged = null
         shareTargetsListener?.let { EdgeLinkHolder.get(this).sessions.listeners.remove(it) }
         shareTargetsListener = null
         server?.stop()
@@ -177,5 +225,6 @@ class PocketFsService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "pocketfs_agent"
+        private const val IDLE_SHUTDOWN_MS = 5 * 60 * 1000L
     }
 }

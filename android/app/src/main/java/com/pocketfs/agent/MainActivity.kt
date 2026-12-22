@@ -1000,6 +1000,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         Popups.setForeground(this)
+        // Restart services if they auto-stopped while idle in the background.
+        startPeerReceiveService()
         EdgeLinkHolder.get(this).sessions.listeners.add(sessionListener)
         // Sessions may have changed while paused (e.g. under the verification popup).
         sessionListener()
