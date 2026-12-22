@@ -25,6 +25,12 @@ pub struct PairedPeer {
     pub pubkey_hex: String,
     #[serde(default)]
     pub shared_key_hex: String,
+    /// Persistent session credentials (session_id + 32-byte key hex) saved after a
+    /// dual-code handshake so previously verified devices reconnect automatically.
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub session_key_hex: String,
     #[serde(default)]
     pub last_known_ips: Vec<String>,
     #[serde(default = "default_auto_mount")]
@@ -61,6 +67,10 @@ impl EdgeLinkVault {
             existing.name = peer.name;
             existing.pubkey_hex = peer.pubkey_hex;
             existing.shared_key_hex.clear();
+            if !peer.session_id.is_empty() && !peer.session_key_hex.is_empty() {
+                existing.session_id = peer.session_id;
+                existing.session_key_hex = peer.session_key_hex;
+            }
             existing.auto_mount = peer.auto_mount;
             for ip in peer.last_known_ips {
                 if !existing.last_known_ips.contains(&ip) {
@@ -70,6 +80,13 @@ impl EdgeLinkVault {
             existing.last_known_ips.truncate(6);
         } else {
             self.peers.push(peer);
+        }
+    }
+
+    pub fn clear_peer_session(&mut self, device_id: &str) {
+        if let Some(existing) = self.peers.iter_mut().find(|p| p.device_id == device_id) {
+            existing.session_id.clear();
+            existing.session_key_hex.clear();
         }
     }
 

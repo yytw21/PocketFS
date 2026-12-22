@@ -1,5 +1,6 @@
 package com.pocketfs.agent
 
+import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -8,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
@@ -48,10 +50,8 @@ object TransferNotify {
         val folder = first.parentFile?.let { relativeToStorage(it) } ?: ""
         val title = "收到来自「$from」的 ${files.size} 个文件"
         val text = if (files.size == 1) "${first.name} · 已保存到 $folder" else "已保存到 $folder"
-        // One file: open it. Several: open PocketFS.
-        val open = if (files.size == 1) viewIntent(ctx, first) else null
-        val intent = open ?: Intent(ctx, MainActivity::class.java)
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // Open the phone's brand File Manager (Browse/Home tab) directly.
+        val intent = openSystemFolderIntent(ctx, folder)
         val pi = PendingIntent.getActivity(
             ctx, id, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -67,6 +67,70 @@ object TransferNotify {
             NotificationManagerCompat.from(ctx).notify(id, n)
         } catch (e: SecurityException) {
             Log.w(TAG, "notification permission missing", e)
+        }
+        Popups.notifyReceivedFolder(folder)
+    }
+
+    fun openSystemFolderIntent(ctx: Context, relDir: String): Intent {
+        val pm = ctx.packageManager
+        // 1. Xiaomi / HyperOS: open File Manager directly on the "浏览" (Browse) tab.
+        val miBrowse = Intent("com.android.fileexplorer.export.VIEW_HOME").apply {
+            setPackage("com.android.fileexplorer")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        if (miBrowse.resolveActivity(pm) != null) return miBrowse
+
+        // 2. Other brand File Managers (OPPO/ColorOS, vivo, Honor, Huawei, etc.).
+        val oemPkgs = listOf(
+            "com.coloros.filemanager",
+            "com.oplus.filemanager",
+            "com.vivo.filemanager",
+            "com.hihonor.filemanager",
+            "com.huawei.hidisk",
+            "com.android.fileexplorer"
+        )
+        for (pkg in oemPkgs) {
+            pm.getLaunchIntentForPackage(pkg)?.let { launch ->
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                return launch
+            }
+        }
+
+        val cleanRel = relDir.trim('/').replace('\\', '/')
+        val docId = if (cleanRel.isEmpty()) "primary:" else "primary:$cleanRel"
+        val docUri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", docId)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val matches = pm.queryIntentActivities(viewIntent, 0)
+        val preferredPkgs = listOf(
+            "com.google.android.documentsui",
+            "com.android.documentsui"
+        )
+        val chosen = preferredPkgs.firstOrNull { pkg ->
+            matches.any { it.activityInfo?.packageName == pkg }
+        }
+        if (chosen != null) {
+            viewIntent.setPackage(chosen)
+            return viewIntent
+        }
+        if (cleanRel.equals("Download", ignoreCase = true) || cleanRel.startsWith("Download/", ignoreCase = true)) {
+            val dlIntent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (dlIntent.resolveActivity(pm) != null) return dlIntent
+        }
+        return viewIntent
+    }
+
+    fun openSystemFolder(ctx: Context, relDir: String): Boolean {
+        return try {
+            ctx.startActivity(openSystemFolderIntent(ctx, relDir))
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "openSystemFolder failed for $relDir", e)
+            false
         }
     }
 

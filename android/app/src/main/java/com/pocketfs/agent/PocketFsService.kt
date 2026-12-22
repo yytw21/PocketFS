@@ -202,7 +202,7 @@ class PocketFsService : Service() {
         server?.stop()
         server = null
         EdgeLinkHolder.get(this).stopDiscovery()
-        EdgeLinkHolder.get(this).sessions.revokeAll()
+        EdgeLinkHolder.get(this).sessions.closeAllSockets()
         ShareTargets.update(applicationContext, EdgeLinkHolder.get(this).sessions)
         HandshakeRegistry.onNewRequest = null
         releaseLocks()

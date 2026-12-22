@@ -263,27 +263,79 @@ fn connect_devices(
     };
 
     if let Some((addr, device_id)) = lan_target {
-        let (creds, info) = cli_handshake(addr)?;
-        let client = Arc::new(PocketFsClient::with_auth(addr, pool, Some(creds)));
+        // Try saved session first so previously verified phones reconnect without dual-code prompt.
+        let saved_peer = device_id
+            .as_deref()
+            .and_then(|id| vault.find_peer(id))
+            .or_else(|| vault.find_peer_by_ip(&addr.ip().to_string()))
+            .cloned();
+        let saved_creds = saved_peer.as_ref().and_then(|p| {
+            if p.session_id.is_empty() || p.session_key_hex.len() != 64 {
+                return None;
+            }
+            let bytes = hex::decode(&p.session_key_hex).ok()?;
+            if bytes.len() != 32 {
+                return None;
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Some((AuthCreds { session_id: p.session_id.clone(), key }, p.name.clone()))
+        });
+
+        let (client, dev_name) = if let Some((creds, name)) = saved_creds {
+            let c = Arc::new(PocketFsClient::with_auth(addr, pool, Some(creds)));
+            if c.ping().is_ok() {
+                (c, name)
+            } else {
+                let (new_creds, info) = cli_handshake(addr)?;
+                let sid = new_creds.session_id.clone();
+                let sk_hex = hex::encode(new_creds.key);
+                let c2 = Arc::new(PocketFsClient::with_auth(addr, pool, Some(new_creds)));
+                if let Some(id) = &device_id {
+                    vault.upsert_peer(PairedPeer {
+                        device_id: id.clone(),
+                        name: info.name.clone(),
+                        pubkey_hex: String::new(),
+                        shared_key_hex: String::new(),
+                        session_id: sid,
+                        session_key_hex: sk_hex,
+                        last_known_ips: vec![addr.ip().to_string()],
+                        auto_mount: true,
+                    });
+                    let _ = save_vault(&vault);
+                }
+                (c2, info.name)
+            }
+        } else {
+            let (creds, info) = cli_handshake(addr)?;
+            let sid = creds.session_id.clone();
+            let sk_hex = hex::encode(creds.key);
+            let c = Arc::new(PocketFsClient::with_auth(addr, pool, Some(creds)));
+            if let Some(id) = &device_id {
+                vault.upsert_peer(PairedPeer {
+                    device_id: id.clone(),
+                    name: info.name.clone(),
+                    pubkey_hex: String::new(),
+                    shared_key_hex: String::new(),
+                    session_id: sid,
+                    session_key_hex: sk_hex,
+                    last_known_ips: vec![addr.ip().to_string()],
+                    auto_mount: true,
+                });
+                let _ = save_vault(&vault);
+            }
+            (c, info.name)
+        };
         if let Some(id) = &device_id {
             client.set_reconnect_hook(make_reconnect_hook(id.clone()));
-            vault.upsert_peer(PairedPeer {
-                device_id: id.clone(),
-                name: info.name.clone(),
-                pubkey_hex: String::new(),
-                shared_key_hex: String::new(),
-                last_known_ips: vec![addr.ip().to_string()],
-                auto_mount: true,
-            });
-            let _ = save_vault(&vault);
         }
         let pong = client.ping().context("加密通道建立后 PING 失败")?;
         println!("已连接: {addr} ({pong})");
         mounts.push(DeviceMount {
             device: AdbDevice {
                 serial: device_id.unwrap_or_else(|| addr.to_string()),
-                model: info.name.clone(),
-                display_name: sanitize_device_name(&info.name),
+                model: dev_name.clone(),
+                display_name: sanitize_device_name(&dev_name),
             },
             fs: CachedRemoteFs::new(client, cache_cfg.clone()),
         });

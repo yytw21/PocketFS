@@ -68,8 +68,8 @@ pub struct GuiState {
     pub discovered_peers: Mutex<Vec<DiscoveredPeer>>,
     pub pairing: Mutex<Option<PairingUiState>>,
     pub pair_tx: Mutex<Option<mpsc::Sender<PairAction>>>,
-    /// Sessions verified during this run (device_id -> creds, name). Never written to disk:
-    /// after the app restarts every phone must be verified again with the dual code.
+    /// Trusted sessions (device_id -> creds, name), loaded from peers.json on startup
+    /// so previously verified phones reconnect silently without repeating dual-code verification.
     pub sessions: Mutex<HashMap<String, (AuthCreds, String)>>,
     pub mount_handle: Mutex<Option<WinFspMountHandle>>,
     pub is_mounted: AtomicBool,
@@ -83,6 +83,29 @@ pub struct GuiState {
 
 impl GuiState {
     pub fn new(drive: String, apk_path: PathBuf) -> Arc<Self> {
+        let mut initial_sessions = HashMap::new();
+        if let Ok(vault) = load_or_create_vault() {
+            for p in vault.peers {
+                if !p.session_id.is_empty() && p.session_key_hex.len() == 64 {
+                    if let Ok(bytes) = hex::decode(&p.session_key_hex) {
+                        if bytes.len() == 32 {
+                            let mut key = [0u8; 32];
+                            key.copy_from_slice(&bytes);
+                            initial_sessions.insert(
+                                p.device_id,
+                                (
+                                    AuthCreds {
+                                        session_id: p.session_id,
+                                        key,
+                                    },
+                                    p.name,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Arc::new(Self {
             drive,
             apk_path,
@@ -90,7 +113,7 @@ impl GuiState {
             discovered_peers: Mutex::new(Vec::new()),
             pairing: Mutex::new(None),
             pair_tx: Mutex::new(None),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(initial_sessions),
             mount_handle: Mutex::new(None),
             is_mounted: AtomicBool::new(false),
             router: Mutex::new(None),
@@ -144,8 +167,12 @@ impl GuiState {
                             new_devs.push((sanitize_device_name(&name), name, fs));
                         }
                         Err(FsError::PermissionDenied) => {
-                            // Phone restarted or the user disconnected us: verify again.
+                            // User revoked this PC on the phone: clear saved session so it asks to verify again.
                             self.sessions.lock().remove(&p.device_id);
+                            if let Ok(mut v) = load_or_create_vault() {
+                                v.clear_peer_session(&p.device_id);
+                                let _ = save_vault(&v);
+                            }
                         }
                         Err(_) => {}
                     }
@@ -153,7 +180,11 @@ impl GuiState {
             }
         }
 
-        if new_devs.is_empty() {
+        // Only fall back to headless ADB mode when no EdgeLink v2 LAN peers were found.
+        // If LAN peers are present, prefer the encrypted LAN session (auto-resumed above
+        // or initiated via the "连接（双端验证）" button) so phone<->PC features work.
+        let has_lan_peers = !self.discovered_peers.lock().is_empty();
+        if new_devs.is_empty() && !has_lan_peers {
             let adb = find_adb();
             if let Ok(adb_devs) = list_devices(&adb) {
                 for (idx, dev) in adb_devs.iter().enumerate() {
@@ -271,6 +302,8 @@ impl GuiState {
             let info = hs.peer.clone();
             match hs.confirm() {
                 Ok(creds) => {
+                    let sid = creds.session_id.clone();
+                    let sk_hex = hex::encode(creds.key);
                     st.sessions
                         .lock()
                         .insert(peer.device_id.clone(), (creds, info.name.clone()));
@@ -280,6 +313,8 @@ impl GuiState {
                             name: info.name,
                             pubkey_hex: String::new(),
                             shared_key_hex: String::new(),
+                            session_id: sid,
+                            session_key_hex: sk_hex,
                             last_known_ips: vec![peer.addr.ip().to_string()],
                             auto_mount: true,
                         });
@@ -1380,17 +1415,27 @@ impl PocketFsApp {
                 if peers.is_empty() {
                     ui.label(RichText::new("暂未发现局域网/热点手机，请确保手机已打开 PocketFS 并点击顶部「重扫」").size(12.0).color(Color32::from_rgb(107, 114, 128)));
                 } else {
+                    let active_models: HashSet<String> = self
+                        .state
+                        .devices
+                        .lock()
+                        .iter()
+                        .map(|(_, m, _)| m.to_ascii_lowercase())
+                        .collect();
                     for p in peers {
                         ui.horizontal(|ui| {
-                            let connected = self.state.sessions.lock().contains_key(&p.device_id);
-                            let (tag, col) = if connected {
+                            let lan_authed = self.state.sessions.lock().contains_key(&p.device_id);
+                            let adb_active = !lan_authed && active_models.contains(&p.name.to_ascii_lowercase());
+                            let (tag, col) = if lan_authed {
                                 ("已连接", Color32::from_rgb(22, 163, 74))
+                            } else if adb_active {
+                                ("ADB模式", Color32::from_rgb(37, 99, 235))
                             } else {
                                 ("未连接", Color32::from_rgb(217, 119, 6))
                             };
                             ui.label(RichText::new(format!("[{tag}]")).color(col).strong().size(12.0));
                             ui.label(RichText::new(format!("{} ({}) · {}", p.name, p.addr.ip(), p.channel)).size(12.5).color(Color32::from_rgb(31, 41, 55)));
-                            if !connected && ui.button("连接（双端验证）").clicked() {
+                            if !lan_authed && ui.button("连接（双端验证）").clicked() {
                                 self.state.start_pairing(p.clone());
                             }
                         });

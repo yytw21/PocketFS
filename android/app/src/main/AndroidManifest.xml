@@ -27,6 +27,11 @@
     <queries>
         <package android:name="com.android.bluetooth" />
         <package android:name="com.google.android.bluetooth" />
+        <package android:name="com.android.fileexplorer" />
+        <package android:name="com.coloros.filemanager" />
+        <package android:name="com.oplus.filemanager" />
+        <package android:name="com.google.android.documentsui" />
+        <package android:name="com.android.documentsui" />
         <intent>
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="*/*" />
@@ -34,6 +39,13 @@
         <intent>
             <action android:name="android.intent.action.SEND_MULTIPLE" />
             <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="vnd.android.document/directory" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW_DOWNLOADS" />
         </intent>
     </queries>
 

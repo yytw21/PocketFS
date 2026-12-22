@@ -2,5 +2,6 @@
 members = [
     "crates/pocketfs-core",
     "crates/pocketfs-host",
+    "crates/pocketfs-shell",
 ]
 resolver = "2"

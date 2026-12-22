@@ -34,6 +34,13 @@ object Popups {
     @Volatile
     var onForegroundChanged: ((Boolean) -> Unit)? = null
 
+    fun notifyReceivedFolder(relDir: String) {
+        val fg = foregroundRef?.get()
+        if (fg != null && !fg.isFinishing && !fg.isDestroyed) {
+            fg.runOnUiThread { TransferNotify.openSystemFolder(fg, relDir) }
+        }
+    }
+
     fun hasForegroundActivity(): Boolean {
         val fg = foregroundRef?.get()
         return fg != null && !fg.isFinishing && !fg.isDestroyed

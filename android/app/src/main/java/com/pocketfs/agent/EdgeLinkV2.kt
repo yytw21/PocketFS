@@ -47,27 +47,87 @@ class PcSession(
 }
 
 /**
- * Live sessions only; nothing is persisted. When the service restarts every PC has to
- * go through the dual one-time-code handshake again, which is the intended behaviour.
+ * Trusted PC sessions. Persisted to [storeFile] when provided so previously verified PCs
+ * reconnect silently via challenge-response resume across app / idle service restarts,
+ * until the user explicitly revokes them.
  */
-class SessionRegistry {
+class SessionRegistry(private val storeFile: File? = null) {
     private val sessions = ConcurrentHashMap<String, PcSession>()
     val listeners: MutableList<() -> Unit> = CopyOnWriteArrayList()
 
     companion object {
         const val MAX_SESSIONS = 8
-        const val IDLE_EXPIRY_MS = 12L * 60 * 60 * 1000
+    }
 
-        /**
-         * A session with no connection at all is only useful for the PC's automatic
-         * reconnect after a network blip, which happens within seconds. The PC keeps the
-         * key in memory only, so after it exits the session can never be used again.
-         */
-        const val OFFLINE_EXPIRY_MS = 10L * 60 * 1000
+    init {
+        loadPersisted()
+    }
+
+    private fun loadPersisted() {
+        val f = storeFile ?: return
+        if (!f.exists()) return
+        try {
+            val arr = org.json.JSONArray(f.readText(StandardCharsets.UTF_8))
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val sid = o.optString("session_id")
+                val keyHex = o.optString("key_hex")
+                if (sid.isEmpty() || keyHex.length != 64) continue
+                val key = fromHex(keyHex) ?: continue
+                val s = PcSession(
+                    sessionId = sid,
+                    key = key,
+                    peerName = o.optString("peer_name", "PC"),
+                    peerInfo = o.optString("peer_info", ""),
+                    peerIp = o.optString("peer_ip", ""),
+                    createdAtMs = o.optLong("created_at_ms", System.currentTimeMillis())
+                )
+                sessions[sid] = s
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot load trusted sessions", e)
+        }
+    }
+
+    @Synchronized
+    private fun savePersisted() {
+        val f = storeFile ?: return
+        try {
+            val arr = org.json.JSONArray()
+            for (s in sessions.values) {
+                if (s.sessionId == "adb") continue
+                arr.put(
+                    JSONObject()
+                        .put("session_id", s.sessionId)
+                        .put("key_hex", SecureSession.toHex(s.key))
+                        .put("peer_name", s.peerName)
+                        .put("peer_info", s.peerInfo)
+                        .put("peer_ip", s.peerIp)
+                        .put("created_at_ms", s.createdAtMs)
+                )
+            }
+            f.writeText(arr.toString(), StandardCharsets.UTF_8)
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot save trusted sessions", e)
+        }
+    }
+
+    private fun fromHex(hex: String): ByteArray? {
+        if (hex.length % 2 != 0) return null
+        val out = ByteArray(hex.length / 2)
+        return try {
+            for (i in out.indices) {
+                out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            out
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun attach(s: PcSession, socket: Socket) {
         s.sockets.add(socket)
+        s.lastUsedMs = System.currentTimeMillis()
         notifyChanged()
     }
 
@@ -78,27 +138,20 @@ class SessionRegistry {
         return true
     }
 
-    private fun expired(s: PcSession, now: Long): Boolean =
-        s.sessionId != "adb" && (
-            now - s.lastUsedMs > IDLE_EXPIRY_MS ||
-                (!s.online && now - s.offlineSinceMs > OFFLINE_EXPIRY_MS)
-            )
-
     fun create(key: ByteArray, peerName: String, peerInfo: String, peerIp: String): PcSession {
-        expire()
-        // The same PC verified again (e.g. after restarting): its old sessions are dead
-        // weight, since the PC kept their keys in memory only. Keep any still in use.
-        for (old in sessions.values) {
-            if (old.sessionId != "adb" && !old.online && old.peerName == peerName && old.peerIp == peerIp) {
+        // Replace any older offline session for the same PC name so the list stays tidy.
+        for (old in sessions.values.toList()) {
+            if (old.sessionId != "adb" && !old.online && old.peerName == peerName) {
                 revoke(old.sessionId)
             }
         }
         if (sessions.size >= MAX_SESSIONS) {
-            sessions.values.minByOrNull { it.lastUsedMs }?.let { revoke(it.sessionId) }
+            sessions.values.filter { it.sessionId != "adb" }.minByOrNull { it.lastUsedMs }?.let { revoke(it.sessionId) }
         }
         val sid = SecureSession.toHex(SecureSession.randomBytes(16))
         val s = PcSession(sid, key, peerName, peerInfo, peerIp)
         sessions[sid] = s
+        savePersisted()
         notifyChanged()
         return s
     }
@@ -108,19 +161,10 @@ class SessionRegistry {
         sessions[sessionId] = PcSession(sessionId, key, peerName, "ADB", "127.0.0.1")
     }
 
-    fun get(sid: String): PcSession? {
-        val s = sessions[sid] ?: return null
-        if (expired(s, System.currentTimeMillis())) {
-            revoke(sid)
-            return null
-        }
-        return s
-    }
+    fun get(sid: String): PcSession? = sessions[sid]
 
-    fun list(): List<PcSession> {
-        expire()
-        return sessions.values.filter { it.sessionId != "adb" }.sortedBy { it.createdAtMs }
-    }
+    fun list(): List<PcSession> =
+        sessions.values.filter { it.sessionId != "adb" }.sortedBy { it.createdAtMs }
 
     fun revoke(sid: String) {
         val s = sessions.remove(sid) ?: return
@@ -131,18 +175,27 @@ class SessionRegistry {
             } catch (_: Exception) {
             }
         }
+        savePersisted()
+        notifyChanged()
+    }
+
+    /** Close live sockets on service stop without forgetting trusted PCs. */
+    fun closeAllSockets() {
+        for (s in sessions.values) {
+            s.outbox.failAll("服务已休眠")
+            for (sock in s.sockets.toList()) {
+                try {
+                    sock.close()
+                } catch (_: Exception) {
+                }
+            }
+            s.sockets.clear()
+        }
         notifyChanged()
     }
 
     fun revokeAll() {
         for (sid in sessions.keys.toList()) revoke(sid)
-    }
-
-    private fun expire() {
-        val now = System.currentTimeMillis()
-        for (s in sessions.values) {
-            if (expired(s, now)) revoke(s.sessionId)
-        }
     }
 
     private fun notifyChanged() {
@@ -270,7 +323,7 @@ class EdgeLinkManager(private val context: Context) {
     private val storeFile = File(context.filesDir, "edgelink_peers.json")
     val deviceId: String
     val deviceName: String = Build.MODEL ?: "Android"
-    val sessions = SessionRegistry()
+    val sessions = SessionRegistry(File(context.filesDir, "trusted_sessions.json"))
 
     private val discoveryRunning = AtomicBoolean(false)
     private var udpSocket: DatagramSocket? = null

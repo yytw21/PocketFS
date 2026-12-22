@@ -402,7 +402,10 @@ impl TransferHub {
 
         if self.manage_sendto {
             let names: Vec<String> = devs.iter().map(|(dn, _, _)| dn.clone()).collect();
-            thread::spawn(move || sync_sendto_shortcuts(&names));
+            thread::spawn(move || {
+                sync_sendto_shortcuts(&names);
+                sync_explorer_context_menu(&names);
+            });
         }
     }
 
@@ -796,6 +799,7 @@ impl TransferHub {
         }
         if self.manage_sendto {
             remove_all_sendto_shortcuts();
+            remove_all_explorer_context_menu();
         }
     }
 }
@@ -880,6 +884,150 @@ pub fn remove_all_sendto_shortcuts() {
         }
     }
 }
+
+#[cfg(windows)]
+fn sync_explorer_context_menu(device_names: &[String]) {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+    };
+
+    remove_all_explorer_context_menu();
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe_str = exe.to_string_lossy().into_owned();
+    let ico_str = exe
+        .parent()
+        .map(|p| p.join("pocketfs.ico"))
+        .filter(|p| p.exists())
+        .map(|p| format!("{},0", p.to_string_lossy()))
+        .unwrap_or_else(|| format!("{exe_str},0"));
+
+    // Write device list for the Windows 11 top-level IExplorerCommand shell extension (pocketfs_shell.dll).
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let dir = std::path::PathBuf::from(appdata).join("EdgeLink");
+        let _ = std::fs::create_dir_all(&dir);
+        let payload = serde_json::json!({
+            "exe": exe_str,
+            "icon": ico_str,
+            "devices": device_names,
+        });
+        let _ = std::fs::write(dir.join("context_devices.json"), payload.to_string());
+    }
+
+    if device_names.is_empty()
+        || exe.parent().is_some_and(|p| p.join("pocketfs_shell.dll").exists())
+    {
+        return;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn set_sz(hkey: HKEY, name: Option<&str>, val: &str) {
+        let wname = name.map(wide);
+        let wval = wide(val);
+        let bytes = (wval.len() * 2) as u32;
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                wname.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                0,
+                REG_SZ,
+                wval.as_ptr() as *const u8,
+                bytes,
+            );
+        }
+    }
+
+    for base in [r"Software\Classes\*\shell", r"Software\Classes\Directory\shell"] {
+        for dev in device_names {
+            let safe = sanitize_filename(dev);
+            let key_path = wide(&format!(r"{base}\PocketFS_Send_{safe}"));
+            let mut hkey: HKEY = std::ptr::null_mut();
+            let rc = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, key_path.as_ptr(), &mut hkey) };
+            if rc == 0 && !hkey.is_null() {
+                set_sz(hkey, None, &format!("发送到手机：{dev}"));
+                set_sz(hkey, Some("Icon"), &ico_str);
+                unsafe { RegCloseKey(hkey) };
+
+                let cmd_path = wide(&format!(r"{base}\PocketFS_Send_{safe}\command"));
+                let mut hcmd: HKEY = std::ptr::null_mut();
+                let rc2 = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, cmd_path.as_ptr(), &mut hcmd) };
+                if rc2 == 0 && !hcmd.is_null() {
+                    let arg_dev = dev.replace('"', "");
+                    set_sz(hcmd, None, &format!("\"{exe_str}\" --send-to \"{arg_dev}\" \"%1\""));
+                    unsafe { RegCloseKey(hcmd) };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_explorer_context_menu(_device_names: &[String]) {}
+
+#[cfg(windows)]
+pub fn remove_all_explorer_context_menu() {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+        KEY_ENUMERATE_SUB_KEYS, KEY_WRITE,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    for base in [r"Software\Classes\*\shell", r"Software\Classes\Directory\shell"] {
+        let wbase = wide(base);
+        let mut hbase: HKEY = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                wbase.as_ptr(),
+                0,
+                KEY_ENUMERATE_SUB_KEYS | KEY_WRITE,
+                &mut hbase,
+            )
+        };
+        if rc != 0 || hbase.is_null() {
+            continue;
+        }
+        let mut to_delete = Vec::new();
+        let mut idx = 0u32;
+        loop {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            let r = unsafe {
+                RegEnumKeyExW(
+                    hbase,
+                    idx,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if r != 0 {
+                break;
+            }
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if name.starts_with("PocketFS_Send_") {
+                to_delete.push(name);
+            }
+            idx += 1;
+        }
+        for name in to_delete {
+            let wname = wide(&name);
+            unsafe { RegDeleteTreeW(hbase, wname.as_ptr()) };
+        }
+        unsafe { RegCloseKey(hbase) };
+    }
+}
+
+#[cfg(not(windows))]
+pub fn remove_all_explorer_context_menu() {}
 
 /// Client mode invoked by Windows "SendTo" shortcut: `pocketfs-gui.exe --send-to <device> <files...>`
 #[allow(dead_code)]

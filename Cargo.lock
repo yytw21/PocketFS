@@ -2751,6 +2751,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pocketfs-shell"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "polling"
 version = "3.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

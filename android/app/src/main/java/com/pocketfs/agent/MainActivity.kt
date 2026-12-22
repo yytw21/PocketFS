@@ -339,7 +339,12 @@ class MainActivity : AppCompatActivity() {
 
         requestRuntimePermissions()
         startPeerReceiveService()
-        showConnectHub()
+        val initialDir = intent?.getStringExtra(EXTRA_OPEN_DIR)
+        if (!initialDir.isNullOrBlank()) {
+            openInboxFolder(initialDir)
+        } else {
+            showConnectHub()
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -546,7 +551,12 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#111827"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        stHeader.addView(pillBtn("运行中 :19600", "#ECFDF5", "#059669", "#A7F3D0") {})
+        stHeader.addView(pillBtn("运行中 :19600", "#ECFDF5", "#059669", "#A7F3D0") {
+            startPeerReceiveService()
+            EdgeLinkHolder.get(this).startDiscovery(19600)
+            Toast.makeText(this, "已刷新无线发现与服务 (:19600 / :27204)", Toast.LENGTH_SHORT).show()
+            showConnectHub()
+        })
         statusCard.addView(stHeader)
         statusCard.addView(TextView(this).apply {
             text = "EdgeLink v2 ID: ${edgeLink.deviceId}\n文件访问权限: ${if (hasAllFiles) "已授权" else "未授权（点击右上角授权）"}"
@@ -558,14 +568,26 @@ class MainActivity : AppCompatActivity() {
 
         backgroundGuardCard()?.let { contentContainer.addView(it) }
 
-        // 2. 当前已连接的电脑（每次连接都需双端输入一次性验证码）
-        contentContainer.addView(TextView(this).apply {
+        // 2. 当前已连接的电脑（已验证电脑自动重连，无需重复输码）
+        val pcHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), 0, dp(2), dp(8))
+        }
+        pcHeaderRow.addView(TextView(this).apply {
             text = "当前已连接的电脑 (${connected.size})"
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#6B7280"))
-            setPadding(dp(6), 0, 0, dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        pcHeaderRow.addView(pillBtn("刷新发现", "#EFF6FF", "#2563EB", "#BFDBFE") {
+            startPeerReceiveService()
+            EdgeLinkHolder.get(this).startDiscovery(19600)
+            Toast.makeText(this, "正在广播设备发现信号，请在电脑端点击「刷新连接设备」", Toast.LENGTH_SHORT).show()
+            showConnectHub()
+        })
+        contentContainer.addView(pcHeaderRow)
         val pcCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundBg("#FFFFFF", 18, "#E5E7EB")
@@ -997,6 +1019,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val openDir = intent.getStringExtra(EXTRA_OPEN_DIR)
+        if (!openDir.isNullOrBlank()) {
+            openInboxFolder(openDir)
+        }
+    }
+
+    private fun openInboxFolder(relDir: String) {
+        if (!TransferNotify.openSystemFolder(this, relDir)) {
+            val sd = Environment.getExternalStorageDirectory()
+            val target = File(sd, relDir)
+            if (target.exists() && target.isDirectory) {
+                dirStack.clear()
+                openFolder(target, target.name.ifEmpty { relDir }, true)
+                Toast.makeText(this, "已打开接收目录: $relDir", Toast.LENGTH_SHORT).show()
+            } else {
+                showBrowseHub()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         Popups.setForeground(this)
@@ -1384,5 +1429,9 @@ class MainActivity : AppCompatActivity() {
             append(if (hasAllFiles) "文件权限已开启" else "请点击右上角「授权」")
             if (extra != null) append("\n$extra")
         }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_DIR = "com.pocketfs.agent.extra.OPEN_DIR"
     }
 }
